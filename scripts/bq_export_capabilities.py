@@ -282,7 +282,7 @@ def _probe_recorder_mcp(recorder_bin: Path, data_dir: Path | None) -> tuple[list
 
 
 def _fallback_static_recorder_tools() -> list[dict[str, Any]]:
-    names = [
+    names = sorted([
         "query_klines",
         "query_orderbook",
         "query_trades_and_liquidations",
@@ -290,7 +290,7 @@ def _fallback_static_recorder_tools() -> list[dict[str, Any]]:
         "query_market_overview",
         "manage_local_cache",
         "query_public_endpoint",
-    ]
+    ])
     return [{"name": n, "description": f"Recorder MCP tool {n}", "inputSchema": {"type": "object"}} for n in names]
 
 
@@ -371,11 +371,15 @@ def main(argv: list[str] | None = None) -> int:
         live_tools_hash = hashlib.sha256(
             json.dumps(manifest["tools"], sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
-        # Verify research tools & tool names always match 100%
-        existing_names = [t["tool"] for t in existing["tools"]]
-        live_names = [t["tool"] for t in manifest["tools"]]
+        # Verify tool names always match cleanly in sorted order, plus research tool schemas verbatim!
+        existing_names = sorted(t["tool"] for t in existing["tools"])
+        live_names = sorted(t["tool"] for t in manifest["tools"])
         if existing_names != live_names:
             raise SystemExit(f"Capability alignment drift detected! existing={existing_names} != live={live_names}")
+        existing_res = [t for t in existing["tools"] if t.get("server") == "research"]
+        live_res = [t for t in manifest["tools"] if t.get("server") == "research"]
+        if hashlib.sha256(json.dumps(existing_res, sort_keys=True, separators=(",", ":")).encode()).hexdigest() != hashlib.sha256(json.dumps(live_res, sort_keys=True, separators=(",", ":")).encode()).hexdigest():
+            raise SystemExit("Research MCP schemas drifted from aligned_capabilities.json; re-run scripts/bq_export_capabilities.py")
         if manifest["recorder_source"] == "live_stdio_binary" and existing_tools_hash != live_tools_hash:
             raise SystemExit("Live MCP schemas drifted from aligned_capabilities.json; re-run scripts/bq_export_capabilities.py")
         print(f"OK aligned ({manifest['total_tools_aligned']} tools verified, {existing.get('recorder_endpoints_count', 0)} endpoints)")
