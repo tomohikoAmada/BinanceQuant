@@ -31,7 +31,7 @@ nautilus = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["bq_feed*", "bq_feature*", "bq_model*", "bq_backtest*", "bq_mcp*", "bq_signal*", "bq_order*", "bq_nautilus*"]
+include = ["bq_feed*", "bq_feature*", "bq_model*", "bq_backtest*", "bq_mcp*", "bq_signal*", "bq_order*", "bq_nautilus*", "bq_research*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
