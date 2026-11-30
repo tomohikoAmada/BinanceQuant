@@ -144,7 +144,7 @@ class BmdInstrumentSpec:
     max_quantity: Decimal | None = None
     min_price: Decimal | None = None
     max_price: Decimal | None = None
-    trading_status: str = "TRADING"
+    trading_status: str = "UNKNOWN"
     source: str = "unknown"
     market_step_size: Decimal | None = None
     market_min_quantity: Decimal | None = None
@@ -327,7 +327,7 @@ def spec_from_exchange_info_entry(
         entry.get("baseAsset") or entry.get("base_asset"),
         entry.get("quoteAsset") or entry.get("quote_asset"),
     )
-    status = str(entry.get("status") or entry.get("contractStatus") or entry.get("trading_status") or "TRADING")
+    status = str(entry.get("status") or entry.get("contractStatus") or entry.get("trading_status") or "UNKNOWN")
     raw_req_margin = entry.get("requiredMarginPercent") or entry.get("required_margin_percent")
     raw_maint_margin = entry.get("maintMarginPercent") or entry.get("maint_margin_percent")
     margin_init = Decimal(str(raw_req_margin)) / Decimal("100") if raw_req_margin is not None else None
@@ -411,7 +411,7 @@ def spec_from_reference_event(ev: ReferenceObservationEvent) -> BmdInstrumentSpe
         min_notional=ev.min_notional,
         observe_time_utc_ns=obs_ns,
         source_time_ms=ev.source_time_ms,
-        trading_status=ev.trading_status or "TRADING",
+        trading_status=ev.trading_status or "UNKNOWN",
         source=ev.source,
     )
 
@@ -422,6 +422,7 @@ def latest_instrument_spec_as_of(
     market: Market,
     symbol: str,
     as_of_utc_ns: int | None = None,
+    require_trading: bool = False,
 ) -> BmdInstrumentSpec:
     """Return latest known valid instrument spec whose observation time <= as_of_utc_ns (D4)."""
     best: BmdInstrumentSpec | None = None
@@ -438,6 +439,10 @@ def latest_instrument_spec_as_of(
     if best is None:
         raise UnknownInstrumentSpecError(
             f"No known instrument spec for {market.value}:{symbol} as_of={as_of_utc_ns}"
+        )
+    if require_trading and best.trading_status != "TRADING":
+        raise UnknownInstrumentSpecError(
+            f"Instrument {market.value}:{symbol} eligibility status={best.trading_status} != TRADING"
         )
     return best
 

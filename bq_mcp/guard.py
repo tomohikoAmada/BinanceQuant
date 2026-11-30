@@ -137,18 +137,22 @@ def validate_strategy_code(
                 }
             return {
                 "valid": True,
+                "status": "PASSED",
                 "stage": "all_passed",
                 "submitted_source_audited": True,
+                "submitted_source_executed": False,
                 "perturbation_strategy_id": strategy_instance.strategy_id,
                 "perturbation_coverage": "runtime_reference",
                 "violations": [],
             }
 
     return {
-        "valid": True,
-        "stage": "static_and_parity_passed",
+        "valid": False,
+        "status": "NOT_TESTED",
+        "stage": "not_tested",
         "submitted_source_audited": True,
+        "submitted_source_executed": False,
         "perturbation_strategy_id": None,
         "perturbation_coverage": "static_ast_only",
-        "violations": [],
+        "violations": ["no_sample_events_or_runtime_candidate"],
     }

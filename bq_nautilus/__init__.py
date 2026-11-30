@@ -71,6 +71,7 @@ from .mnt4_sandbox import (
     SandboxHourlyAuditStrategy,
     SandboxHourlyAuditStrategyConfig,
     replay_sealed_hour,
+    replay_sealed_run,
     run_sandbox_session,
 )
 from .mnt4_simulation import (
@@ -84,6 +85,7 @@ from .ml_bridge import (
     CausalMlStrategy,
     CausalMlStrategyConfig,
     CausalTrainingSample,
+    InstrumentIdentityError,
     train_causal_nautilus_bundle,
 )
 from .patterns import (
@@ -114,6 +116,7 @@ from .recorder import (
     bmd_mark_price_to_nautilus,
     bmd_reference_to_custom_data,
     events_to_nautilus_data,
+    inspect_recorder_cache,
     iter_raw_chunk_records,
     load_mcp_export_chunks,
     load_partition_chunks,
@@ -179,6 +182,7 @@ __all__ = [
     "FundingLedgerEntry",
     "FundingPrediction",
     "HourlySanitizedWriter",
+    "InstrumentIdentityError",
     "IsolatedUsdmLedger",
     "L2MicrostructureStrategy",
     "L2MicrostructureStrategyConfig",
@@ -234,6 +238,7 @@ __all__ = [
     "expected_vision_timestamp_unit",
     "fetch_binance_exchange_info_specs",
     "hand_verify_spot_ledger",
+    "inspect_recorder_cache",
     "iter_raw_chunk_records",
     "latest_instrument_spec_as_of",
     "load_mcp_export_chunks",
@@ -249,6 +254,7 @@ __all__ = [
     "reconcile_with_transient_guard",
     "redact_sensitive",
     "replay_sealed_hour",
+    "replay_sealed_run",
     "run_mnt4_market_simulation_suite",
     "run_sandbox_session",
     "run_spot_backtest",

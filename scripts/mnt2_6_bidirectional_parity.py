@@ -995,10 +995,16 @@ async def _run_live_capture_bmd1(
                         mp_dec = mp_dec.quantize(Decimal(1).scaleb(-int(mp_dp)))
                     bmdr_marks[(sym, int(ev.exchange_event_time_ms))] = _norm_dec(mp_dec)
 
-    # Bidirectional check on common interior trades (Live∩BMDR) + full BMDR keys inside [inner_a, inner_b]
-    live_trades = tel["trades"]
-    common_t = set(live_trades.keys()) & set(bmdr_trades.keys())
-    exact_t = sum(1 for k in common_t if live_trades[k] == bmdr_trades[k])
+    # Bidirectional check inside [inner_a, inner_b] in BOTH directions (Recorder -> Live AND Live -> Recorder)
+    live_trades_all = tel["trades"]
+    live_trade_ts = tel.get("trade_ts", {})
+    live_trades_interior = {
+        k: v
+        for k, v in live_trades_all.items()
+        if (inner_a <= live_trade_ts[k] < inner_b) if k in live_trade_ts else (k in bmdr_trades)
+    }
+    common_t = set(live_trades_all.keys()) & set(bmdr_trades.keys())
+    exact_t = sum(1 for k in common_t if live_trades_all[k] == bmdr_trades[k])
     common_m = set(tel["marks"].keys()) & set(bmdr_marks.keys())
     exact_m = sum(1 for k in common_m if tel["marks"][k] == bmdr_marks[k])
     common_l2 = set(tel["l2_snaps"].keys()) & set(bmdr_l2.keys())
@@ -1009,7 +1015,8 @@ async def _run_live_capture_bmd1(
     per_market_symbol: dict[str, dict[str, Any]] = {}
     for mkt_s in ("SPOT", "USDM"):
         for sym in FIVE_SYMBOLS:
-            lt_s = {k for k in live_trades if k[0] == mkt_s and k[1] == sym}
+            lt_s = {k for k in live_trades_all if k[0] == mkt_s and k[1] == sym}
+            lt_int_s = {k for k in live_trades_interior if k[0] == mkt_s and k[1] == sym}
             bt_s = {k for k in bmdr_trades if k[0] == mkt_s and k[1] == sym}
             ct_s = lt_s & bt_s
             lq_s = {k for k in live_q_keys if k[0] == mkt_s and k[1] == sym}
@@ -1018,21 +1025,27 @@ async def _run_live_capture_bmd1(
             ll2_s = {k for k in tel["l2_snaps"] if k[0] == mkt_s and k[1] == sym}
             bl2_s = {k for k in bmdr_l2 if k[0] == mkt_s and k[1] == sym}
             cl2_s = ll2_s & bl2_s
+            exact_t_sym = sum(1 for k in ct_s if live_trades_all[k] == bmdr_trades[k])
+            missed_live_t = len(bt_s - lt_s)
+            missed_bmdr_t = len(lt_int_s - bt_s)
             entry: dict[str, Any] = {
                 "agg_trade": {
                     "live_total": len(lt_s),
+                    "live_interior_total": len(lt_int_s),
                     "bmdr_interior_total": len(bt_s),
                     "common_ids": len(ct_s),
-                    "exact_matches": sum(1 for k in ct_s if live_trades[k] == bmdr_trades[k]),
-                    "missed_by_live": len(bt_s - lt_s),
-                    "status": "PENDING_OBSERVATION" if not ct_s else ("PASS" if len(bt_s - lt_s) == 0 and sum(1 for k in ct_s if live_trades[k] == bmdr_trades[k]) == len(ct_s) else "MISMATCH"),
+                    "exact_matches": exact_t_sym,
+                    "missed_by_live": missed_live_t,
+                    "missed_by_bmdr_interior": missed_bmdr_t,
+                    "status": "PENDING_OBSERVATION" if (not ct_s and not bt_s and not lt_int_s) else ("INSUFFICIENT_EVIDENCE" if (not bt_s or not lt_s) else ("PASS" if missed_live_t == 0 and missed_bmdr_t == 0 and exact_t_sym == len(ct_s) else "MISMATCH")),
                 },
                 "book_ticker": {
+                    "bbo_key_mode": "distinct_tuple_quote_tick_proxy",
                     "live_unique": len(lq_s),
                     "bmdr_interior_unique": len(bq_s),
                     "common_exact": len(cq_s),
                     "missed_by_live": len(bq_s - lq_s),
-                    "status": "PENDING_OBSERVATION" if not bq_s else ("PASS" if len(bq_s - lq_s) == 0 else "MISMATCH"),
+                    "status": "PENDING_OBSERVATION" if (not bq_s and not lq_s) else ("INSUFFICIENT_EVIDENCE" if (not bq_s or not lq_s) else ("PASS" if len(bq_s - lq_s) == 0 else "MISMATCH")),
                 },
                 "l2_common_uid_top5": {
                     "live_sampled_uids": len(ll2_s),
@@ -1060,14 +1073,17 @@ async def _run_live_capture_bmd1(
         "interior_window_utc_ns": [inner_a, inner_b],
         "bidirectional_live_vs_bmdr": {
             "agg_trade": {
-                "live_total": len(live_trades),
+                "live_total": len(live_trades_all),
+                "live_interior_total": len(live_trades_interior),
                 "bmdr_interior_total": len(bmdr_trades),
                 "common_ids": len(common_t),
-                "bmdr_interior_covered_by_live": len(set(bmdr_trades.keys()) & set(live_trades.keys())),
-                "bmdr_interior_missed_by_live": len(set(bmdr_trades.keys()) - set(live_trades.keys())),
+                "bmdr_interior_covered_by_live": len(set(bmdr_trades.keys()) & set(live_trades_all.keys())),
+                "bmdr_interior_missed_by_live": len(set(bmdr_trades.keys()) - set(live_trades_all.keys())),
+                "live_interior_missed_by_bmdr": len(set(live_trades_interior.keys()) - set(bmdr_trades.keys())),
                 "exact_price_qty_matches": exact_t,
             },
             "book_ticker": {
+                "bbo_key_mode": "distinct_tuple_quote_tick_proxy",
                 "live_unique_bbo": len(live_q_keys),
                 "bmdr_interior_unique_bbo": len(bmdr_quotes),
                 "common_exact_bbo": len(common_q),

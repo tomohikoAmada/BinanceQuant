@@ -41,6 +41,18 @@ class CausalCutoffError(RuntimeError):
     """Raised when attempting inference/trading at or before model.trained_until_ns."""
 
 
+class InstrumentIdentityError(ValueError):
+    """Raised when an event for another market or symbol enters a single-instrument causal bridge."""
+
+
+def _parse_nautilus_instrument_id(inst_id: Any) -> tuple[Market, str]:
+    raw = str(inst_id)
+    sym_part = raw.split(".", 1)[0]
+    if sym_part.endswith("-PERP"):
+        return Market.USDM, sym_part.removesuffix("-PERP")
+    return Market.SPOT, sym_part
+
+
 @dataclass(slots=True)
 class CausalTrainingSample:
     """Single causal observation bound to a contiguous healthy epoch of one product."""
@@ -50,6 +62,7 @@ class CausalTrainingSample:
     epoch_id: int
     feature_row: dict[str, Any]
     mid_price: float
+    clock_domain: str = "strategy_visible"
 
 
 class CausalFeatureBridge:
@@ -61,20 +74,39 @@ class CausalFeatureBridge:
         market: Market,
         symbol: str,
         strict_receive_time: bool = False,
+        strict_instrument: bool = False,
+        clock_domain: str = "strategy_visible",
     ) -> None:
         self.market = market
         self.symbol = symbol
+        self.strict_instrument = strict_instrument
+        self.clock_domain = clock_domain
         self.engine = FeatureEngine(strict_receive_time=strict_receive_time)
         self.state = FeatureState()
         self.epoch_id = 0
         self._seq = 0
         self._samples: list[CausalTrainingSample] = []
+        self.foreign_instrument_rejections = 0
+        self.mark_observations: list[dict[str, Any]] = []
 
     def _next_seq(self) -> int:
         self._seq += 1
         return self._seq
 
+    def _matches_target(self, ev_market: Market, ev_symbol: str, inst_label: Any) -> bool:
+        if ev_market == self.market and ev_symbol == self.symbol:
+            return True
+        self.foreign_instrument_rejections += 1
+        if self.strict_instrument:
+            raise InstrumentIdentityError(
+                f"Expected {self.market.value}:{self.symbol}, got {ev_market.value}:{ev_symbol} ({inst_label})"
+            )
+        return False
+
     def on_quote(self, tick: QuoteTick, *, record: bool = False) -> FeatureVector | None:
+        ev_market, ev_symbol = _parse_nautilus_instrument_id(tick.instrument_id)
+        if not self._matches_target(ev_market, ev_symbol, tick.instrument_id):
+            return None
         ev = BookTickerEvent(
             venue="BINANCE",
             market=self.market,
@@ -90,6 +122,7 @@ class CausalFeatureBridge:
         fv = self.engine.update(self.state, ev)
         if record and fv is not None and fv.health_valid and fv.mid_price > 0:
             row = asdict(fv)
+            row["clock_domain"] = self.clock_domain
             self._samples.append(
                 CausalTrainingSample(
                     market=self.market.value,
@@ -97,11 +130,15 @@ class CausalFeatureBridge:
                     epoch_id=self.epoch_id,
                     feature_row=row,
                     mid_price=fv.mid_price,
+                    clock_domain=self.clock_domain,
                 )
             )
         return fv
 
     def on_trade(self, trade: TradeTick) -> FeatureVector | None:
+        ev_market, ev_symbol = _parse_nautilus_instrument_id(trade.instrument_id)
+        if not self._matches_target(ev_market, ev_symbol, trade.instrument_id):
+            return None
         ev = AggTradeEvent(
             venue="BINANCE",
             market=self.market,
@@ -119,26 +156,62 @@ class CausalFeatureBridge:
         )
         return self.engine.update(self.state, ev)
 
-    def on_mark_price(self, mp: MarkPriceUpdate, *, funding_rate: Decimal = Decimal("0")) -> None:
-        ev = MarkPriceEvent(
-            venue="BINANCE",
-            market=self.market,
-            symbol=self.symbol,
-            delivery_seq=self._next_seq(),
-            exchange_event_time_ms=int(mp.ts_event // 1_000_000),
-            receive_time_utc_ns=int(mp.ts_init),
-            mark_price=mp.value.as_decimal(),
-            index_price=mp.value.as_decimal(),
-            estimated_settle_price=mp.value.as_decimal(),
-            funding_rate=funding_rate,
-            next_funding_time_ms=int(mp.ts_event // 1_000_000) + 28_800_000,
-        )
-        self.engine.update(self.state, ev)
+    def on_mark_price(
+        self,
+        mp: MarkPriceUpdate,
+        *,
+        index_price: Decimal | None = None,
+        estimated_settle_price: Decimal | None = None,
+        funding_rate: Decimal | None = None,
+        next_funding_time_ms: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Record MarkPriceUpdate without fabricating missing index_price, settle price, or funding fields."""
+        ev_market, ev_symbol = _parse_nautilus_instrument_id(mp.instrument_id)
+        if not self._matches_target(ev_market, ev_symbol, mp.instrument_id):
+            return None
+        obs = {
+            "market": self.market.value,
+            "symbol": self.symbol,
+            "mark_price": mp.value.as_decimal(),
+            "index_price": index_price,
+            "estimated_settle_price": estimated_settle_price,
+            "predicted_funding_rate": funding_rate,
+            "next_funding_time_ms": next_funding_time_ms,
+            "observed_at_ns": int(mp.ts_event),
+            "first_seen_ns": int(mp.ts_init),
+            "quality_status": "OBSERVED",
+            "missing_fields": [
+                name
+                for name, val in (
+                    ("index_price", index_price),
+                    ("estimated_settle_price", estimated_settle_price),
+                    ("predicted_funding_rate", funding_rate),
+                    ("next_funding_time_ms", next_funding_time_ms),
+                )
+                if val is None
+            ],
+        }
+        self.mark_observations.append(obs)
+        st = self.state.get(self.market, self.symbol)
+        st.mark_price_val = float(mp.value.as_decimal())
+        if index_price is not None:
+            st.index_price_val = float(index_price)
+            if st.index_price_val > 0:
+                st.basis_bps = ((st.mark_price_val - st.index_price_val) / st.index_price_val) * 10_000.0
+        if funding_rate is not None:
+            st.predicted_funding_rate = float(funding_rate)
+            st.funding_rate = float(funding_rate)
+        if next_funding_time_ms is not None:
+            st.next_funding_time_ms = int(next_funding_time_ms)
+        return obs
 
     def on_liquidation(self, liq: BmdLiquidationData) -> None:
+        ev_market = Market(liq.market)
+        if not self._matches_target(ev_market, liq.symbol, f"{liq.market}:{liq.symbol}"):
+            return
         ev = LiquidationEvent(
             venue="BINANCE",
-            market=Market(liq.market),
+            market=ev_market,
             symbol=liq.symbol,
             delivery_seq=self._next_seq(),
             exchange_event_time_ms=int(liq.ts_event // 1_000_000),
@@ -157,6 +230,9 @@ class CausalFeatureBridge:
         self.engine.update(self.state, ev)
 
     def on_status(self, status: InstrumentStatus) -> None:
+        ev_market, ev_symbol = _parse_nautilus_instrument_id(status.instrument_id)
+        if not self._matches_target(ev_market, ev_symbol, status.instrument_id):
+            return
         sym_state = self.state.get(self.market, self.symbol)
         was_healthy = sym_state.health_valid
         ev = StreamHealthEvent(
@@ -223,18 +299,23 @@ def train_causal_nautilus_bundle(
     if embargo_ns <= 0:
         raise ValueError("embargo_ns must be > 0 to prevent label/feature overlap leakage")
     bridge = CausalFeatureBridge(market=market, symbol=symbol)
-    timeline: list[tuple[int, int, Any]] = []
-    for st in statuses:
-        timeline.append((int(st.ts_init), 0, st))
-    for tr in trades:
-        timeline.append((int(tr.ts_init), 1, tr))
+    # Preserve authentic delivery sequence when timestamps tie instead of forcing event-type order (R3).
+    timeline: list[tuple[int, int, str, Any]] = []
+    seq = 0
     for q in quotes:
-        timeline.append((int(q.ts_init), 2, q))
+        seq += 1
+        timeline.append((int(q.ts_init), seq, "quote", q))
+    for tr in trades:
+        seq += 1
+        timeline.append((int(tr.ts_init), seq, "trade", tr))
+    for st in statuses:
+        seq += 1
+        timeline.append((int(st.ts_init), seq, "status", st))
     timeline.sort(key=lambda item: (item[0], item[1]))
-    for _, kind, obj in timeline:
-        if kind == 0:
+    for _, _, kind, obj in timeline:
+        if kind == "status":
             bridge.on_status(obj)
-        elif kind == 1:
+        elif kind == "trade":
             bridge.on_trade(obj)
         else:
             bridge.on_quote(obj, record=True)
@@ -385,5 +466,6 @@ __all__ = [
     "CausalMlStrategy",
     "CausalMlStrategyConfig",
     "CausalTrainingSample",
+    "InstrumentIdentityError",
     "train_causal_nautilus_bundle",
 ]

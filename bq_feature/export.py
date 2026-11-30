@@ -29,7 +29,9 @@ def extract_feature_rows(
         else:
             vec = eng.update(state, ev)
             if vec is not None:
-                rows.append(asdict(vec))
+                row = asdict(vec)
+                row["health_epoch"] = state.get(ev.market, ev.symbol).health_epoch
+                rows.append(row)
     return rows
 
 

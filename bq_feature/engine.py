@@ -17,17 +17,53 @@ from bq_feed.events import (
     MarkPriceEvent,
     OrderBookSnapshotEvent,
     ReferenceObservationEvent,
+    Stream,
     StreamHealthEvent,
 )
 
 
-def _event_ts_ns(ev: MarketEvent, *, strict_receive_time: bool = False) -> int | None:
+def _event_ts_ns(
+    ev: MarketEvent,
+    *,
+    strict_receive_time: bool = False,
+    allow_proxy_epoch_zero: bool = False,
+) -> int | None:
     if ev.receive_time_utc_ns is not None:
         return ev.receive_time_utc_ns
     if strict_receive_time:
         return None
-    exch = getattr(ev, "exchange_event_time_ms", None) or getattr(ev, "trade_time_ms", None) or getattr(ev, "order_trade_time_ms", None)
-    return int(exch or 0) * 1_000_000
+    exch = (
+        getattr(ev, "exchange_event_time_ms", None)
+        or getattr(ev, "trade_time_ms", None)
+        or getattr(ev, "order_trade_time_ms", None)
+        or getattr(ev, "source_time_ms", None)
+    )
+    if exch is not None:
+        return int(exch) * 1_000_000
+    if allow_proxy_epoch_zero:
+        return 0
+    return None
+
+
+def _is_bad_quality_flags(flags: tuple[str, ...] | list[str]) -> bool:
+    for flag in flags:
+        low = str(flag).lower()
+        if low in {
+            "sequence_gap",
+            "ingress_drop",
+            "reconnect_gap",
+            "malformed",
+            "queue_overflow",
+            "ws_disconnect",
+            "subscribe_failed",
+            "out_of_order",
+            "clock_jump",
+            "depth_snapshot_superseded",
+            "gap",
+            "stale",
+        } or any(tok in low for tok in ("drop", "gap", "malformed", "overflow")):
+            return True
+    return False
 
 
 @dataclass(slots=True)
@@ -92,8 +128,22 @@ class SymbolFeatureState:
     trade_sizes: deque[float] = field(default_factory=lambda: deque(maxlen=32))
     # R9 FSI: basis + funding + throttled forceOrder count proxy
     funding_rate: float = 0.0
+    predicted_funding_rate: float | None = None
+    settled_funding_rate: float | None = None
+    next_funding_time_ms: int | None = None
+    mark_price_val: float | None = None
+    index_price_val: float | None = None
     basis_bps: float = 0.0
     liq_events_window: deque[int] = field(default_factory=lambda: deque(maxlen=64))
+    # Per-stream health & epoch tracking (R1/R4)
+    stream_health: dict[Stream, bool] = field(default_factory=dict)
+    stream_reasons: dict[Stream, str] = field(default_factory=dict)
+    health_epoch: int = 0
+    depth_synced: bool = False
+    last_book_update_id: int | None = None
+    had_book_before: bool = False
+    last_reference_first_seen_ns: int | None = None
+    reference_revision: int = 0
     # R6 J_engine: log returns for bipower jump test
     prev_mid_for_return: float | None = None
     log_returns: deque[float] = field(default_factory=lambda: deque(maxlen=60))
@@ -137,15 +187,41 @@ class FeatureEngine:
         st = state.get(health.market, health.symbol)
         state.last_seq = max(state.last_seq, health.delivery_seq)
         if health.status in ("GAP", "STALE", "DEGRADED", "CLOSED", "STOPPED"):
-            st.health_valid = False
-            st.health_reason = f"{health.status}:{health.reason}"
-            # Do not keep stale L2/OFI state across gaps.
-            st.prev_bid_price = None
-            st.prev_ask_price = None
-            st.rolling_ofi.clear()
+            st.stream_health[health.stream] = False
+            st.stream_reasons[health.stream] = f"{health.status}:{health.reason}"
+            st.health_epoch += 1
+            if health.stream in (Stream.DIFF_DEPTH, Stream.ORDERBOOK):
+                st.depth_bids.clear()
+                st.depth_asks.clear()
+                st.depth_synced = False
+                st.last_book_update_id = None
+            if health.stream in (Stream.DIFF_DEPTH, Stream.ORDERBOOK, Stream.BOOK_TICKER):
+                st.health_valid = False
+                st.health_reason = f"{health.stream.value}:{health.status}:{health.reason}"
+                st.best_bid_price = None
+                st.best_bid_qty = None
+                st.best_ask_price = None
+                st.best_ask_qty = None
+                st.prev_bid_price = None
+                st.prev_bid_qty = None
+                st.prev_ask_price = None
+                st.prev_ask_qty = None
+                st.prev_mid_for_return = None
+                st.rolling_ofi.clear()
+                st.resting_adds.clear()
+                st.resting_cancels.clear()
         elif health.status == "LIVE":
-            st.health_valid = True
-            st.health_reason = "OK"
+            st.stream_health[health.stream] = True
+            st.stream_reasons[health.stream] = "OK"
+            # Do NOT clear a bad book/depth block merely because an unrelated stream (e.g. AGG_TRADE) reports LIVE.
+            if health.stream in (Stream.BOOK_TICKER, Stream.ORDERBOOK):
+                book_bad = any(
+                    st.stream_health.get(s, True) is False
+                    for s in (Stream.DIFF_DEPTH, Stream.BOOK_TICKER, Stream.ORDERBOOK)
+                )
+                if not book_bad:
+                    st.health_valid = True
+                    st.health_reason = "OK"
 
     def _update_klines(self, st: SymbolFeatureState, ts_ns: int, price: float, qty: float) -> None:
         b1 = ts_ns // 1_000_000_000
@@ -228,6 +304,10 @@ class FeatureEngine:
         st.prev_mid_for_return = mid
         self._update_klines(st, ts_ns, mid, 0.0)
 
+    def _prune_liq_window(self, st: SymbolFeatureState, ts_ns: int) -> None:
+        while st.liq_events_window and ts_ns - st.liq_events_window[0] > 60_000_000_000:
+            st.liq_events_window.popleft()
+
     def update(self, state: FeatureState, event: MarketEvent) -> FeatureVector | None:
         """Pure causal state transition driven exclusively by delivered event + current state."""
         ts_ns = _event_ts_ns(event, strict_receive_time=self._strict_receive_time)
@@ -236,12 +316,27 @@ class FeatureEngine:
             return None
         state.last_seq = max(state.last_seq, event.delivery_seq)
         st = state.get(event.market, event.symbol)
+        # Always evict expired 60s liquidations at decision/event timestamp, even when only quotes/trades arrive.
+        self._prune_liq_window(st, ts_ns)
+        bad_flags = _is_bad_quality_flags(getattr(event, "quality_flags", ()))
 
         if isinstance(event, BookTickerEvent):
-            # Healthy BBO packet after a stale/gap event restores BBO liveness if source isn't crossed
-            if st.health_reason.startswith("STALE:"):
-                st.health_valid = True
-                st.health_reason = "OK"
+            if bad_flags:
+                st.stream_health[Stream.BOOK_TICKER] = False
+                st.stream_reasons[Stream.BOOK_TICKER] = "QUALITY_FLAG"
+                st.health_epoch += 1
+                st.health_valid = False
+                st.health_reason = "book_ticker:QUALITY_FLAG"
+                st.best_bid_price = st.best_bid_qty = st.best_ask_price = st.best_ask_qty = None
+                st.rolling_ofi.clear()
+                return self.snapshot(state, event.market, event.symbol, event.delivery_seq, ts_ns)
+            st.stream_health[Stream.BOOK_TICKER] = True
+            if not st.stream_reasons.get(Stream.DIFF_DEPTH, "OK").startswith(("GAP:", "STALE:")):
+                if st.health_reason.startswith(("STALE:", "book_ticker:STALE:", "book_ticker:GAP:")):
+                    st.health_valid = True
+                    st.health_reason = "OK"
+            if st.stream_health.get(Stream.DIFF_DEPTH, True) is False:
+                st.health_valid = False
             self._update_bbo_metrics(
                 st,
                 ts_ns,
@@ -251,8 +346,22 @@ class FeatureEngine:
                 event.best_ask_quantity,
             )
         elif isinstance(event, OrderBookSnapshotEvent):
+            if bad_flags:
+                st.stream_health[Stream.DIFF_DEPTH] = False
+                st.depth_synced = False
+                st.last_book_update_id = None
+                st.depth_bids.clear()
+                st.depth_asks.clear()
+                st.health_valid = False
+                st.health_reason = "diff_depth:BAD_SNAPSHOT"
+                return self.snapshot(state, event.market, event.symbol, event.delivery_seq, ts_ns)
             st.depth_bids = {p: q for p, q in event.bids if q > 0}
             st.depth_asks = {p: q for p, q in event.asks if q > 0}
+            st.stream_health[Stream.DIFF_DEPTH] = True
+            st.stream_reasons[Stream.DIFF_DEPTH] = "OK"
+            st.depth_synced = True
+            st.last_book_update_id = int(event.last_update_id)
+            st.had_book_before = True
             st.health_valid = True
             st.health_reason = "OK"
             if st.depth_bids and st.depth_asks:
@@ -260,6 +369,32 @@ class FeatureEngine:
                 ba = min(st.depth_asks)
                 self._update_bbo_metrics(st, ts_ns, bb, st.depth_bids[bb], ba, st.depth_asks[ba])
         elif isinstance(event, DepthUpdateEvent):
+            # Refuse to apply deltas on unhealthy/unsynced book or after bad quality flags!
+            if (
+                bad_flags
+                or st.stream_health.get(Stream.DIFF_DEPTH, True) is False
+                or (not st.depth_synced and st.had_book_before)
+            ):
+                st.stream_health[Stream.DIFF_DEPTH] = False
+                st.depth_synced = False
+                st.last_book_update_id = None
+                st.depth_bids.clear()
+                st.depth_asks.clear()
+                st.best_bid_price = st.best_bid_qty = st.best_ask_price = st.best_ask_qty = None
+                st.health_valid = False
+                if bad_flags:
+                    st.health_reason = f"diff_depth:QUALITY:{','.join(event.quality_flags)}"
+                return self.snapshot(state, event.market, event.symbol, event.delivery_seq, ts_ns)
+            if st.last_book_update_id is not None and int(event.first_update_id) > st.last_book_update_id + 1:
+                st.stream_health[Stream.DIFF_DEPTH] = False
+                st.depth_synced = False
+                st.last_book_update_id = None
+                st.depth_bids.clear()
+                st.depth_asks.clear()
+                st.best_bid_price = st.best_bid_qty = st.best_ask_price = st.best_ask_qty = None
+                st.health_valid = False
+                st.health_reason = "diff_depth:SEQUENCE_GAP"
+                return self.snapshot(state, event.market, event.symbol, event.delivery_seq, ts_ns)
             for p, q in event.bids:
                 if q == 0:
                     st.depth_bids.pop(p, None)
@@ -270,6 +405,8 @@ class FeatureEngine:
                     st.depth_asks.pop(p, None)
                 else:
                     st.depth_asks[p] = q
+            st.last_book_update_id = int(event.final_update_id)
+            st.had_book_before = True
             if st.depth_bids and st.depth_asks:
                 bb = max(st.depth_bids)
                 ba = min(st.depth_asks)
@@ -295,16 +432,23 @@ class FeatureEngine:
             st.last_trade_is_buy = is_buy
             self._update_klines(st, ts_ns, px, qty)
         elif isinstance(event, MarkPriceEvent):
+            st.mark_price_val = float(event.mark_price)
+            st.index_price_val = float(event.index_price) if event.index_price is not None else None
+            st.predicted_funding_rate = float(event.funding_rate) if event.funding_rate is not None else None
+            st.next_funding_time_ms = int(event.next_funding_time_ms) if event.next_funding_time_ms is not None else None
             st.funding_rate = float(event.funding_rate)
             idx_p = float(event.index_price)
             if idx_p > 0:
                 st.basis_bps = ((float(event.mark_price) - idx_p) / idx_p) * 10_000.0
         elif isinstance(event, LiquidationEvent):
             st.liq_events_window.append(ts_ns)
-            while st.liq_events_window and ts_ns - st.liq_events_window[0] > 60_000_000_000:
-                st.liq_events_window.popleft()
+            self._prune_liq_window(st, ts_ns)
         elif isinstance(event, ReferenceObservationEvent):
+            # Track settled funding separately from predicted rate; preserve first_seen & revision without mutating past rows
+            st.last_reference_first_seen_ns = ts_ns
+            st.reference_revision += 1
             if event.funding_rate_settled is not None:
+                st.settled_funding_rate = float(event.funding_rate_settled)
                 st.funding_rate = float(event.funding_rate_settled)
             return None
 
@@ -325,6 +469,28 @@ class FeatureEngine:
             or st.best_ask_price is None
             or st.best_ask_qty is None
         ):
+            if not st.health_valid and st.had_book_before:
+                return FeatureVector(
+                    delivery_seq=delivery_seq,
+                    timestamp_ns=ts_ns,
+                    market=market.value,
+                    symbol=symbol,
+                    health_valid=False,
+                    mid_price=0.0,
+                    spread_bps=0.0,
+                    microprice=0.0,
+                    bbo_imbalance=0.0,
+                    ofi=0.0,
+                    net_limit_flow=0.0,
+                    pcvr=0.0,
+                    sweep_cluster=float(st.sweep_run),
+                    fragmentation=0.0,
+                    fsi=abs(st.funding_rate) * 10_000.0 + abs(st.basis_bps) + float(len(st.liq_events_window)),
+                    j_engine=0.0,
+                    volume_clock_bars=st.volume_clock_bars,
+                    kline_1s_close=st.kline_1s.close if st.kline_1s is not None else 0.0,
+                    kline_5s_close=st.kline_5s.close if st.kline_5s is not None else 0.0,
+                )
             return None
 
         bp = float(st.best_bid_price)

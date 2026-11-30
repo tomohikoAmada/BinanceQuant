@@ -31,6 +31,7 @@ from nautilus_trader.model import (
 )
 from nautilus_trader.trading import Strategy
 
+from .custom_data import BMD_STREAM_QUALITY_DATATYPE, BmdStreamQualityData, wrap_custom_data
 from .patterns import MAKER_QUEUE_BOUNDARY_NOTICE
 
 BINANCE_VENUE = Venue("BINANCE")
@@ -111,72 +112,193 @@ def build_l2_snapshot_and_updates(
 
 
 class _L2ScenarioStrategyConfig(StrategyConfig):
-    def __init__(self, *, instrument: Any, actions: tuple[dict[str, Any], ...], **kw: Any) -> None:
+    def __init__(
+        self,
+        *,
+        instrument: Any,
+        actions: tuple[dict[str, Any], ...],
+        feed_to_strategy_ns: int = 0,
+        report_to_strategy_ns: int = 0,
+        starting_usdt: Decimal = Decimal("500"),
+        **kw: Any,
+    ) -> None:
         super().__init__(**kw)
         self.instrument = instrument
         self.actions = actions
+        self.feed_to_strategy_ns = int(feed_to_strategy_ns)
+        self.report_to_strategy_ns = int(report_to_strategy_ns)
+        self.starting_usdt = Decimal(str(starting_usdt))
 
 
 class _L2ScenarioStrategy(Strategy):
     def __init__(self, config: _L2ScenarioStrategyConfig) -> None:
         super().__init__(config)
         self._cfg = config
-        self.delta_batches = 0
+        self.exchange_batches = 0
+        self.strategy_visible_batches = 0
+        self._alert_seq = 0
         self.fills: list[dict[str, Any]] = []
+        self.strategy_visible_fills: list[dict[str, Any]] = []
         self.canceled: list[dict[str, Any]] = []
         self.rejected: list[dict[str, Any]] = []
         self.orders_by_tag: dict[str, Any] = {}
+        self.strategy_visible_cash_usdt: Decimal = config.starting_usdt
+        self.strategy_visible_pos_qty: Decimal = Decimal(0)
         self.visible_cash_history: list[tuple[int, str]] = []
+        self.timeline_events: list[dict[str, Any]] = []
 
     def on_start(self) -> None:
         self.subscribe_book_deltas(self._cfg.instrument.id, BookType.L2_MBP, managed=True)
 
-    def on_book_deltas(self, deltas: OrderBookDeltas) -> None:
-        self.delta_batches += 1
+    def _execute_action(self, act: dict[str, Any], trigger_label: str) -> None:
         inst = self._cfg.instrument
-        for act in self._cfg.actions:
-            if int(act["on_batch"]) != self.delta_batches:
-                continue
-            kind = act["kind"]
-            tag = str(act.get("tag", f"b{self.delta_batches}_{kind}"))
-            if kind == "limit_buy":
-                order = self.order_factory.limit(
-                    instrument_id=inst.id,
-                    order_side=OrderSide.BUY,
-                    quantity=Quantity.from_decimal_dp(Decimal(str(act["qty"])), inst.size_precision),
-                    price=Price.from_decimal_dp(Decimal(str(act["price"])), inst.price_precision),
-                    time_in_force=TimeInForce.IOC if act.get("ioc") else TimeInForce.GTC,
-                    post_only=bool(act.get("post_only", False)),
-                )
-                self.orders_by_tag[tag] = order
-                self.submit_order(order)
-            elif kind == "market_buy":
-                order = self.order_factory.market(
-                    instrument_id=inst.id,
-                    order_side=OrderSide.BUY,
-                    quantity=Quantity.from_decimal_dp(Decimal(str(act["qty"])), inst.size_precision),
-                )
-                self.orders_by_tag[tag] = order
-                self.submit_order(order)
-            elif kind == "cancel_tag":
-                target = self.orders_by_tag.get(str(act["target_tag"]))
-                if target is not None and not target.is_closed:
-                    self.cancel_order(target.client_order_id)
+        kind = act["kind"]
+        tag = str(act.get("tag", f"{trigger_label}_{kind}"))
+        now_ns = int(self.clock.timestamp_ns())
+        req_cash = act.get("require_visible_cash_usdt")
+        if req_cash is not None and self.strategy_visible_cash_usdt < Decimal(str(req_cash)):
+            self.timeline_events.append(
+                {
+                    "stage": "strategy_skipped_insufficient_visible_cash",
+                    "tag": tag,
+                    "ts_ns": now_ns,
+                    "visible_cash_usdt": str(self.strategy_visible_cash_usdt),
+                }
+            )
+            return
+        if kind == "limit_buy":
+            order = self.order_factory.limit(
+                instrument_id=inst.id,
+                order_side=OrderSide.BUY,
+                quantity=Quantity.from_decimal_dp(Decimal(str(act["qty"])), inst.size_precision),
+                price=Price.from_decimal_dp(Decimal(str(act["price"])), inst.price_precision),
+                time_in_force=TimeInForce.IOC if act.get("ioc") else TimeInForce.GTC,
+                post_only=bool(act.get("post_only", False)),
+            )
+            self.orders_by_tag[tag] = order
+            self.timeline_events.append({"stage": "order_submitted", "tag": tag, "ts_ns": now_ns})
+            self.submit_order(order)
+        elif kind == "market_buy":
+            order = self.order_factory.market(
+                instrument_id=inst.id,
+                order_side=OrderSide.BUY,
+                quantity=Quantity.from_decimal_dp(Decimal(str(act["qty"])), inst.size_precision),
+            )
+            self.orders_by_tag[tag] = order
+            self.timeline_events.append({"stage": "order_submitted", "tag": tag, "ts_ns": now_ns})
+            self.submit_order(order)
+        elif kind == "market_sell":
+            order = self.order_factory.market(
+                instrument_id=inst.id,
+                order_side=OrderSide.SELL,
+                quantity=Quantity.from_decimal_dp(Decimal(str(act["qty"])), inst.size_precision),
+            )
+            self.orders_by_tag[tag] = order
+            self.timeline_events.append({"stage": "order_submitted", "tag": tag, "ts_ns": now_ns})
+            self.submit_order(order)
+        elif kind == "cancel_tag":
+            target = self.orders_by_tag.get(str(act["target_tag"]))
+            if target is not None and not target.is_closed:
+                self.timeline_events.append({"stage": "cancel_submitted", "tag": str(act["target_tag"]), "ts_ns": now_ns})
+                self.cancel_order(target.client_order_id)
 
-    def on_order_filled(self, event: Any) -> None:
-        acc = self.portfolio.account(BINANCE_VENUE)
-        free_usdt = str(acc.balance_free(USDT).as_decimal()) if acc and acc.balance_free(USDT) else "0"
-        self.fills.append(
+    def _on_strategy_visible_batch(self, batch_idx: int) -> None:
+        self.strategy_visible_batches += 1
+        self.timeline_events.append(
             {
-                "client_order_id": str(event.client_order_id),
-                "qty": str(event.last_qty),
-                "px": str(event.last_px),
-                "ts_event": int(event.ts_event),
-                "ts_init": int(event.ts_init),
-                "free_usdt_after_fill": free_usdt,
+                "stage": "strategy_feed_visible",
+                "batch_idx": batch_idx,
+                "ts_ns": int(self.clock.timestamp_ns()),
             }
         )
-        self.visible_cash_history.append((int(self.clock.timestamp_ns()), free_usdt))
+        for act in self._cfg.actions:
+            if act.get("on_batch") is not None and int(act["on_batch"]) == batch_idx:
+                self._execute_action(act, f"b{batch_idx}")
+
+    def on_book_deltas(self, deltas: OrderBookDeltas) -> None:
+        self.exchange_batches += 1
+        batch_idx = self.exchange_batches
+        ts_exchange = int(deltas.ts_event)
+        self.timeline_events.append(
+            {
+                "stage": "venue_book_updated",
+                "batch_idx": batch_idx,
+                "ts_ns": ts_exchange,
+            }
+        )
+        feed_delay = self._cfg.feed_to_strategy_ns
+        if feed_delay <= 0:
+            self._on_strategy_visible_batch(batch_idx)
+        else:
+            self._alert_seq += 1
+            self.clock.set_time_alert_ns(
+                f"mnt4_feed_{batch_idx}_{self._alert_seq}",
+                ts_exchange + feed_delay,
+                lambda _ev, b=batch_idx: self._on_strategy_visible_batch(b),
+            )
+
+    def _deliver_fill_report_to_strategy(self, fill_rec: dict[str, Any]) -> None:
+        side = fill_rec["side"]
+        qty = Decimal(fill_rec["qty"])
+        px = Decimal(fill_rec["px"])
+        fee = Decimal(fill_rec["fee_usdt"])
+        if side == "BUY":
+            self.strategy_visible_cash_usdt -= qty * px + fee
+            self.strategy_visible_pos_qty += qty
+        else:
+            self.strategy_visible_cash_usdt += qty * px - fee
+            self.strategy_visible_pos_qty -= qty
+        now_ns = int(self.clock.timestamp_ns())
+        self.strategy_visible_fills.append({**fill_rec, "report_delivered_ts_ns": now_ns})
+        self.visible_cash_history.append((now_ns, str(self.strategy_visible_cash_usdt)))
+        self.timeline_events.append(
+            {
+                "stage": "report_visible_to_strategy",
+                "client_order_id": fill_rec["client_order_id"],
+                "ts_ns": now_ns,
+                "visible_cash_usdt": str(self.strategy_visible_cash_usdt),
+            }
+        )
+        rep_count = len(self.strategy_visible_fills)
+        for act in self._cfg.actions:
+            if act.get("on_report_count") is not None and int(act["on_report_count"]) == rep_count:
+                self._execute_action(act, f"rep{rep_count}")
+
+    def on_order_filled(self, event: Any) -> None:
+        side = "BUY" if "BUY" in str(event.order_side) else "SELL"
+        comm = getattr(event, "commission", None)
+        fee_parts = str(comm).split() if comm is not None else []
+        fee_amt = str(Decimal(fee_parts[0])) if fee_parts and len(fee_parts) >= 2 and fee_parts[1] == "USDT" else "0"
+        fill_ts = int(event.ts_event)
+        fill_rec = {
+            "client_order_id": str(event.client_order_id),
+            "side": side,
+            "qty": str(event.last_qty),
+            "px": str(event.last_px),
+            "fee_usdt": fee_amt,
+            "ts_event": fill_ts,
+            "ts_init": int(event.ts_init),
+            "report_visible_ts_ns": fill_ts + self._cfg.report_to_strategy_ns,
+        }
+        self.fills.append(fill_rec)
+        self.timeline_events.append(
+            {
+                "stage": "exchange_fill_executed",
+                "client_order_id": fill_rec["client_order_id"],
+                "ts_ns": fill_ts,
+                "px": fill_rec["px"],
+                "qty": fill_rec["qty"],
+            }
+        )
+        if self._cfg.report_to_strategy_ns <= 0:
+            self._deliver_fill_report_to_strategy(fill_rec)
+        else:
+            self._alert_seq += 1
+            self.clock.set_time_alert_ns(
+                f"mnt4_report_{len(self.fills)}_{self._alert_seq}",
+                fill_ts + self._cfg.report_to_strategy_ns,
+                lambda _ev, r=fill_rec: self._deliver_fill_report_to_strategy(r),
+            )
 
     def on_order_canceled(self, event: Any) -> None:
         self.canceled.append({"client_order_id": str(event.client_order_id), "ts_event": int(event.ts_event)})
@@ -200,11 +322,37 @@ def _run_l2_sim(
     starting_usdt: Decimal = Decimal("500"),
     fee_rate: Decimal = Decimal("0.001"),
 ) -> dict[str, Any]:
+    # Put OrderBookDeltas on pure exchange timeline (feed_to_strategy_ns=0 at BacktestEngine ingest);
+    # feed_to_strategy_ns and report_to_strategy_ns are enforced separately on strategy wakeups & report arrival!
     data = build_l2_snapshot_and_updates(
         instrument=instrument,
         snapshots=snapshots,
-        feed_to_strategy_ns=latency.feed_to_strategy_ns,
+        feed_to_strategy_ns=0,
     )
+    if snapshots:
+        max_ts = max(int(s[0]) for s in snapshots)
+        tail_ts = (
+            max_ts
+            + int(latency.feed_to_strategy_ns)
+            + max(int(latency.order_to_exchange_ns), int(latency.cancel_to_exchange_ns))
+            + int(latency.report_to_strategy_ns)
+            + 50_000_000
+        )
+        data.append(
+            wrap_custom_data(
+                BMD_STREAM_QUALITY_DATATYPE,
+                BmdStreamQualityData(
+                    market="SPOT",
+                    symbol=str(instrument.symbol),
+                    stream="l2_sim_clock_drain",
+                    status="LIVE",
+                    reason="drain_alerts",
+                    observed_time_utc_ns=tail_ts,
+                    ts_event=tail_ts,
+                    ts_init=tail_ts,
+                ),
+            )
+        )
     engine = BacktestEngine(
         BacktestEngineConfig(
             trader_id=TraderId("MNT4-L2-SIM"),
@@ -212,7 +360,8 @@ def _run_l2_sim(
         )
     )
     try:
-        # Enforce L2_MBP + liquidity_consumption=True + bar_execution=False (no bar fills)
+        # Outbound StaticLatencyModel uses base_latency_nanos=0 + insert/update/cancel ONLY;
+        # inbound report_to_strategy_ns NEVER mutates order entry arrival latency!
         engine.add_venue(
             venue=BINANCE_VENUE,
             oms_type=OmsType.NETTING,
@@ -221,7 +370,7 @@ def _run_l2_sim(
             book_type=BookType.L2_MBP,
             fee_model=MakerTakerFeeModel(maker_rate=fee_rate, taker_rate=fee_rate),
             latency_model=StaticLatencyModel(
-                base_latency_nanos=latency.report_to_strategy_ns,
+                base_latency_nanos=0,
                 insert_latency_nanos=latency.order_to_exchange_ns,
                 update_latency_nanos=latency.order_to_exchange_ns,
                 cancel_latency_nanos=latency.cancel_to_exchange_ns,
@@ -230,7 +379,15 @@ def _run_l2_sim(
             bar_execution=False,
         )
         engine.add_instrument(instrument)
-        strat = _L2ScenarioStrategy(_L2ScenarioStrategyConfig(instrument=instrument, actions=tuple(actions)))
+        strat = _L2ScenarioStrategy(
+            _L2ScenarioStrategyConfig(
+                instrument=instrument,
+                actions=tuple(actions),
+                feed_to_strategy_ns=latency.feed_to_strategy_ns,
+                report_to_strategy_ns=latency.report_to_strategy_ns,
+                starting_usdt=starting_usdt,
+            )
+        )
         engine.add_strategy(strat)
         engine.add_data(data)
         engine.run()
@@ -249,10 +406,14 @@ def _run_l2_sim(
                 "report_to_strategy_ns": latency.report_to_strategy_ns,
             },
             "fills": strat.fills,
+            "strategy_visible_fills": strat.strategy_visible_fills,
             "canceled": strat.canceled,
             "rejected": strat.rejected,
             "final_total_usdt": total_usdt,
+            "strategy_visible_cash_usdt": str(strat.strategy_visible_cash_usdt),
+            "strategy_visible_pos_qty": str(strat.strategy_visible_pos_qty),
             "visible_cash_history": strat.visible_cash_history,
+            "timeline_events": strat.timeline_events,
         }
     finally:
         engine.dispose()
@@ -361,6 +522,30 @@ def run_mnt4_market_simulation_suite(*, spot_btc_instrument: Any) -> dict[str, A
             "final_total_usdt": r["final_total_usdt"],
         }
 
+    # Case 6: Independent report_to_strategy_ns (never alters first fill; shifts report visibility & report-gated actions)
+    report_lat_results = {}
+    for rep_ms in (0, 10, 25):
+        r = _run_l2_sim(
+            instrument=spot_btc_instrument,
+            snapshots=snaps_jump,
+            actions=[
+                {"on_batch": 1, "kind": "market_buy", "qty": "0.10000", "tag": "first"},
+                {"on_report_count": 1, "kind": "market_buy", "qty": "0.05000", "tag": "second_after_report"},
+            ],
+            latency=ThreeStageLatencyProfile(
+                feed_to_strategy_ns=0,
+                order_to_exchange_ns=2_000_000,
+                report_to_strategy_ns=rep_ms * 1_000_000,
+            ),
+        )
+        report_lat_results[f"{rep_ms}ms"] = {
+            "first_fill_px": r["fills"][0]["px"] if r["fills"] else None,
+            "first_fill_ts": r["fills"][0]["ts_event"] if r["fills"] else None,
+            "first_report_delivered_ts": r["strategy_visible_fills"][0]["report_delivered_ts_ns"] if r["strategy_visible_fills"] else None,
+            "visible_cash_history": r["visible_cash_history"],
+            "fills_count": len(r["fills"]),
+        }
+
     return {
         "status": "PASSED",
         "maker_queue_boundary_notice": MAKER_QUEUE_BOUNDARY_NOTICE,
@@ -392,6 +577,7 @@ def run_mnt4_market_simulation_suite(*, spot_btc_instrument: Any) -> dict[str, A
                 "slow_cancel_fill_usdt": race_slow_cancel["final_total_usdt"],
             },
         },
+        "case6_report_latency_independence": report_lat_results,
     }
 
 

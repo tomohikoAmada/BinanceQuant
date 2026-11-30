@@ -21,6 +21,195 @@ class CapabilitySpec:
     notes: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class StreamCapabilityRecord:
+    """Structured R10 capability record keyed by (path, market, symbol, stream, cadence)."""
+
+    path: str  # "recorder" | "bmd_gateway" | "nautilus_bplus"
+    market: Market
+    symbol: str
+    stream: Stream
+    cadence: str
+    valid_from_ns: int | None
+    valid_until_ns: int | None
+    evidence: str
+    status: str  # "VERIFIED" | "PROXY" | "PENDING_OBSERVATION" | "UNSUPPORTED" | "FROZEN_D2"
+
+
+def build_default_capability_records(
+    symbols: tuple[str, ...] = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"),
+) -> dict[tuple[str, Market, str, Stream, str], StreamCapabilityRecord]:
+    """Build granular (path, market, symbol, stream, cadence) capability registry per R10."""
+    out: dict[tuple[str, Market, str, Stream, str], StreamCapabilityRecord] = {}
+    for sym in symbols:
+        for st in (Stream.BOOK_TICKER, Stream.AGG_TRADE, Stream.DIFF_DEPTH):
+            out[("recorder", Market.SPOT, sym, st, "raw_ws")] = StreamCapabilityRecord(
+                "recorder", Market.SPOT, sym, st, "raw_ws", None, None, "M7_S_BMDR_archive", "VERIFIED"
+            )
+            out[("nautilus_bplus", Market.SPOT, sym, st, "raw_ws")] = StreamCapabilityRecord(
+                "nautilus_bplus", Market.SPOT, sym, st, "raw_ws", None, None, "M-NT4R_parity_subject", "PROXY"
+            )
+        for st in (Stream.BOOK_TICKER, Stream.AGG_TRADE, Stream.DIFF_DEPTH, Stream.MARK_PRICE):
+            out[("recorder", Market.USDM, sym, st, "raw_ws")] = StreamCapabilityRecord(
+                "recorder", Market.USDM, sym, st, "raw_ws", None, None, "M7_S_BMDR_archive", "VERIFIED"
+            )
+            out[("nautilus_bplus", Market.USDM, sym, st, "raw_ws")] = StreamCapabilityRecord(
+                "nautilus_bplus", Market.USDM, sym, st, "raw_ws", None, None, "M-NT4R_parity_subject", "PROXY"
+            )
+    return out
+
+
+STREAM_CAPABILITY_REGISTRY = build_default_capability_records()
+
+
+def compare_bidirectional_sequences(
+    left_records: Iterable[tuple[str, int | None, tuple[Any, ...]]],
+    right_records: Iterable[tuple[str, int | None, tuple[Any, ...]]],
+    *,
+    stream: str,
+    interior_start_ns: int | None = None,
+    interior_end_ns: int | None = None,
+    boundary_buffer_ns: int = 0,
+) -> dict[str, Any]:
+    """Strict bidirectional stream comparator that never collapses repeated A->B->A BBO values.
+
+    Each input item is `(key, ts_ns, payload_tuple)`.
+    """
+    left_all = list(left_records)
+    right_all = list(right_records)
+
+    def _in_strict(ts: int | None) -> bool:
+        if ts is None:
+            return interior_start_ns is None and interior_end_ns is None
+        if interior_start_ns is not None and ts < interior_start_ns:
+            return False
+        if interior_end_ns is not None and ts >= interior_end_ns:
+            return False
+        return True
+
+    def _in_buffered(ts: int | None) -> bool:
+        if ts is None:
+            return True
+        lo = (interior_start_ns - boundary_buffer_ns) if interior_start_ns is not None else None
+        hi = (interior_end_ns + boundary_buffer_ns) if interior_end_ns is not None else None
+        if lo is not None and ts < lo:
+            return False
+        if hi is not None and ts >= hi:
+            return False
+        return True
+
+    left_map: dict[str, tuple[int | None, tuple[Any, ...]]] = {}
+    left_dups = 0
+    left_conflicts = 0
+    for k, ts, payload in left_all:
+        if not _in_buffered(ts):
+            continue
+        if k in left_map:
+            left_dups += 1
+            if left_map[k][1] != payload:
+                left_conflicts += 1
+        else:
+            left_map[k] = (ts, payload)
+
+    right_map: dict[str, tuple[int | None, tuple[Any, ...]]] = {}
+    right_dups = 0
+    right_conflicts = 0
+    for k, ts, payload in right_all:
+        if not _in_buffered(ts):
+            continue
+        if k in right_map:
+            right_dups += 1
+            if right_map[k][1] != payload:
+                right_conflicts += 1
+        else:
+            right_map[k] = (ts, payload)
+
+    left_strict_keys = {k for k, (ts, _) in left_map.items() if _in_strict(ts)}
+    right_strict_keys = {k for k, (ts, _) in right_map.items() if _in_strict(ts)}
+
+    if not left_strict_keys and not right_strict_keys:
+        return {
+            "stream": stream,
+            "left_raw_count": len(left_all),
+            "right_raw_count": len(right_all),
+            "left_unique_keys": 0,
+            "right_unique_keys": 0,
+            "left_duplicates": left_dups,
+            "right_duplicates": right_dups,
+            "left_conflicts": left_conflicts,
+            "right_conflicts": right_conflicts,
+            "left_only_count": 0,
+            "right_only_count": 0,
+            "same_key_diff_values": 0,
+            "boundary_attributed_count": 0,
+            "status": "NO_OBSERVATION",
+        }
+
+    if not left_strict_keys or not right_strict_keys:
+        return {
+            "stream": stream,
+            "left_raw_count": len(left_all),
+            "right_raw_count": len(right_all),
+            "left_unique_keys": len(left_strict_keys),
+            "right_unique_keys": len(right_strict_keys),
+            "left_duplicates": left_dups,
+            "right_duplicates": right_dups,
+            "left_conflicts": left_conflicts,
+            "right_conflicts": right_conflicts,
+            "left_only_count": len(left_strict_keys),
+            "right_only_count": len(right_strict_keys),
+            "same_key_diff_values": 0,
+            "boundary_attributed_count": 0,
+            "status": "INSUFFICIENT_EVIDENCE",
+        }
+
+    # Pair any strict left key against buffered right (and vice versa) so clock jitter at boundary is attributed cleanly.
+    matched_keys: set[str] = set()
+    boundary_attributed = 0
+    left_only: list[str] = []
+    right_only: list[str] = []
+
+    for lk in sorted(left_strict_keys):
+        if lk in right_map:
+            matched_keys.add(lk)
+            if lk not in right_strict_keys:
+                boundary_attributed += 1
+        else:
+            left_only.append(lk)
+
+    for rk in sorted(right_strict_keys):
+        if rk in left_map:
+            matched_keys.add(rk)
+            if rk not in left_strict_keys:
+                boundary_attributed += 1
+        else:
+            right_only.append(rk)
+
+    diff_values = sum(1 for k in matched_keys if left_map[k][1] != right_map[k][1])
+    if left_only or right_only or diff_values or left_conflicts or right_conflicts or left_dups or right_dups:
+        status = "MISMATCH"
+    else:
+        status = "PASSED"
+
+    return {
+        "stream": stream,
+        "left_raw_count": len(left_all),
+        "right_raw_count": len(right_all),
+        "left_unique_keys": len(left_strict_keys),
+        "right_unique_keys": len(right_strict_keys),
+        "left_duplicates": left_dups,
+        "right_duplicates": right_dups,
+        "left_conflicts": left_conflicts,
+        "right_conflicts": right_conflicts,
+        "matched_count": len(matched_keys),
+        "left_only_count": len(left_only),
+        "right_only_count": len(right_only),
+        "same_key_diff_values": diff_values,
+        "boundary_attributed_count": boundary_attributed,
+        "status": status,
+    }
+
+
 LIVE_CAPABILITY_MATRIX: dict[tuple[Market, Stream], CapabilitySpec] = {
     (Market.SPOT, Stream.BOOK_TICKER): CapabilitySpec(Market.SPOT, Stream.BOOK_TICKER, True, True, "SUPPORTED", "Spot BBO omits exchange E/T; rely on receive_time_utc_ns & update_id"),
     (Market.SPOT, Stream.AGG_TRADE): CapabilitySpec(Market.SPOT, Stream.AGG_TRADE, True, True, "SUPPORTED"),

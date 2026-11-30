@@ -11,6 +11,7 @@ runs/
 models/
 bq_workspace/
 .DS_Store
-rust_bmd_tonic/target/
+BinanceGatewayClientBenchmark/target/
+*.egg-info/
 *.so
 *.dylib

@@ -44,6 +44,7 @@ from .instruments import (
     BmdInstrumentSpec,
     DEFAULT_USDM_TIER1_BRACKETS,
     LeverageBracketTier,
+    UnknownInstrumentSpecError,
 )
 from .usdm_accounting import (
     BinanceTieredMarginModel,
@@ -579,6 +580,7 @@ def run_usdm_backtest(
     starting_usdt: Decimal = Decimal("50"),
     leverage: int = 5,
     brackets: Sequence[LeverageBracketTier] | None = None,
+    strict_brackets: bool = False,
     maker_fee_rate: Decimal = Decimal("0.0002"),
     taker_fee_rate: Decimal = Decimal("0.0005"),
     latency_ns: int = 0,
@@ -588,6 +590,11 @@ def run_usdm_backtest(
     """Run Nautilus BacktestEngine (MARGIN, NETTING, BinanceTieredMarginModel, liquidation_enabled) alongside IsolatedUsdmLedger."""
     if spec.market != Market.USDM:
         raise ValueError(f"Expected Market.USDM spec, got {spec.market}")
+    if brackets is None and strict_brackets:
+        raise UnknownInstrumentSpecError(
+            f"Strict brackets mode requires explicit leverage brackets for {spec.symbol}; refusing fixture fallback"
+        )
+    bracket_source = "supplied" if brackets is not None else "assumed_fixture"
     inst = spec.to_nautilus_instrument()
     used_brackets = tuple(
         brackets
@@ -648,6 +655,8 @@ def run_usdm_backtest(
             "instrument_id": str(inst.id),
             "starting_usdt": str(starting_usdt),
             "leverage": leverage,
+            "bracket_source": bracket_source,
+            "trading_status": spec.trading_status,
             "final_total_usdt": str(total_usdt),
             "final_free_usdt": str(free_usdt),
             "final_locked_usdt": str(locked_usdt),

@@ -89,6 +89,29 @@ class RawEnvelopeRecord:
     receive_monotonic_ns: int
     capture_flags: tuple[str, ...]
     raw_payload: bytes
+    connection_id: str | None = None
+    snapshot_epoch: int | None = None
+    connection_generation: int | None = None
+
+
+def _is_bad_quality_flag(flag: str) -> bool:
+    low = str(flag).lower()
+    if low in {
+        "sequence_gap",
+        "ingress_drop",
+        "reconnect_gap",
+        "malformed",
+        "queue_overflow",
+        "ws_disconnect",
+        "subscribe_failed",
+        "out_of_order",
+        "clock_jump",
+        "depth_snapshot_superseded",
+        "gap",
+        "stale",
+    }:
+        return True
+    return any(tok in low for tok in ("drop", "gap", "malformed", "overflow"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +227,13 @@ def iter_raw_chunk_records(
                 receive_monotonic_ns=int(env["receive_monotonic_ns"]),
                 capture_flags=tuple(str(f) for f in env.get("capture_flags", ())),
                 raw_payload=raw_payload,
+                connection_id=str(env["connection_id"]) if env.get("connection_id") is not None else None,
+                snapshot_epoch=int(env["snapshot_epoch"]) if env.get("snapshot_epoch") is not None else None,
+                connection_generation=(
+                    int(env["connection_generation"])
+                    if env.get("connection_generation") is not None
+                    else (int(env["generation"]) if env.get("generation") is not None else None)
+                ),
             )
             ordinal += 1
 
@@ -400,6 +430,163 @@ def resolve_event_ts_ns(
     return receive_time_utc_ns, "capture_receive_proxy"
 
 
+def _resolve_chunks_index_for_partition(
+    export_root: Path,
+    part: dict[str, Any],
+) -> tuple[Path | None, str]:
+    """Resolve chunks.jsonl across publisher mcp-export layout and Go MCP local download cache layout."""
+    ref = (part.get("files") or {}).get("chunks_jsonl") or {}
+    url_path = str(ref.get("url_path") or "")
+    if url_path:
+        publisher_cand = export_root / url_path.removeprefix("export/")
+        if publisher_cand.is_file():
+            return publisher_cand, "publisher_export"
+    part_market = str(part.get("market", ""))
+    part_id = str(part.get("partition_id", ""))
+    sha = str(ref.get("sha256") or "")
+    if part_market and part_id and len(sha) >= 16:
+        go_cand = export_root / "snapshots" / part_market / part_id / sha[:16] / "chunks.jsonl"
+        if go_cand.is_file():
+            return go_cand, "go_local_cache"
+    return None, "missing"
+
+
+def inspect_recorder_cache(
+    export_root: Path,
+    *,
+    revision_manifest_path: Path | None = None,
+    verify_manifest_sha: bool = True,
+    verify_chunk_sha: bool = False,
+) -> dict[str, Any]:
+    """Inspect publisher mcp-export or portable Go MCP download cache with separate coverage denominators."""
+    export_root = Path(export_root)
+    latest_sha_ok: bool | None = None
+    revision_id: str | None = None
+    manifest_sha256: str | None = None
+    if revision_manifest_path is None:
+        latest_path = export_root / "latest.json"
+        if not latest_path.is_file():
+            raise RecorderArtifactError(f"Missing latest.json in {export_root}")
+        latest = json.loads(latest_path.read_text(encoding="utf-8"))
+        revision_id = str(latest.get("revision_id") or "")
+        revision_manifest_path = export_root / str(latest["manifest_rel_path"])
+        manifest_bytes = revision_manifest_path.read_bytes()
+        manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+        expected_sha = latest.get("manifest_sha256")
+        if expected_sha:
+            latest_sha_ok = manifest_sha256 == str(expected_sha)
+            if verify_manifest_sha and not latest_sha_ok:
+                raise RecorderArtifactError(
+                    f"Manifest sha256 mismatch for revision {revision_id}: {manifest_sha256} != {expected_sha}"
+                )
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+    else:
+        manifest_bytes = Path(revision_manifest_path).read_bytes()
+        manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+        revision_id = str(manifest.get("revision_id") or "")
+
+    archive_targets = {
+        tid: Path(str(info["local_path"]))
+        for tid, info in manifest.get("archive_targets", {}).items()
+        if info.get("local_path")
+    }
+    partitions = manifest.get("partitions", [])
+    go_indexes = 0
+    pub_indexes = 0
+    ready_rows = 0
+    local_raw_rows = 0
+    local_sidecar_rows = 0
+    sha_verified_rows = 0
+    missing_chunks: list[dict[str, Any]] = []
+
+    for part in partitions:
+        part_market = str(part.get("market", ""))
+        part_id = str(part.get("partition_id", ""))
+        chunks_jsonl, layout = _resolve_chunks_index_for_partition(export_root, part)
+        if chunks_jsonl is None:
+            continue
+        if layout == "go_local_cache":
+            go_indexes += 1
+        elif layout == "publisher_export":
+            pub_indexes += 1
+        active_roots = _resolve_candidate_archive_roots(manifest, part_market, part_id)
+        with chunks_jsonl.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if not row.get("ready", False):
+                    continue
+                ready_rows += 1
+                cid = str(row["chunk_id"])
+                sid = row.get("storage_id")
+                t_rel = row.get("target_relative_path")
+                sidecar_rel = row.get("external_manifest_relative_path")
+                raw_path: Path | None = None
+                has_sidecar = False
+
+                if layout == "go_local_cache" and sid and t_rel:
+                    cand = export_root / "storage" / str(sid) / str(t_rel)
+                    if cand.is_file():
+                        raw_path = cand
+                        if sidecar_rel and (export_root / "storage" / str(sid) / str(sidecar_rel)).is_file():
+                            has_sidecar = True
+                else:
+                    if sid and t_rel and str(sid) in archive_targets:
+                        cand = archive_targets[str(sid)] / str(t_rel)
+                        if cand.is_file():
+                            raw_path = cand
+                            if sidecar_rel and (archive_targets[str(sid)] / str(sidecar_rel)).is_file():
+                                has_sidecar = True
+                    if raw_path is None:
+                        for ar in active_roots:
+                            mfile = ar / "manifests" / f"{cid}.manifest.json"
+                            if mfile.is_file():
+                                mdoc = json.loads(mfile.read_text(encoding="utf-8"))
+                                cand = ar / str(mdoc["relative_path"])
+                                if cand.is_file():
+                                    raw_path = cand
+                                    has_sidecar = True
+                                    break
+                if raw_path is None:
+                    if len(missing_chunks) < 50:
+                        missing_chunks.append(
+                            {
+                                "chunk_id": cid,
+                                "market": str(row.get("market", "")),
+                                "symbol": str(row.get("symbol", "")),
+                                "stream": str(row.get("stream", "")),
+                                "reason": "not_downloaded_locally" if layout == "go_local_cache" else "missing_on_publisher_host",
+                                "receive_time_utc_range_ns": row.get("receive_time_utc_range_ns"),
+                            }
+                        )
+                    continue
+                local_raw_rows += 1
+                if has_sidecar:
+                    local_sidecar_rows += 1
+                if verify_chunk_sha:
+                    expected = str(row.get("stored_sha256") or "")
+                    actual = hashlib.sha256(raw_path.read_bytes()).hexdigest()
+                    if expected and actual == expected:
+                        sha_verified_rows += 1
+
+    return {
+        "revision_id": revision_id,
+        "manifest_sha256": manifest_sha256,
+        "latest_digest_verified": latest_sha_ok,
+        "partitions_total": len(partitions),
+        "go_layout_indexes_present": go_indexes,
+        "publisher_layout_indexes_present": pub_indexes,
+        "ready_index_rows": ready_rows,
+        "locally_present_raw_rows": local_raw_rows,
+        "locally_present_raw_and_sidecar_rows": local_sidecar_rows,
+        "sha_verified_rows": sha_verified_rows if verify_chunk_sha else None,
+        "missing_chunk_count": ready_rows - local_raw_rows,
+        "missing_chunks_sample": missing_chunks,
+    }
+
+
 def load_mcp_export_chunks(
     export_root: Path,
     *,
@@ -409,12 +596,22 @@ def load_mcp_export_chunks(
     stream_filter: set[str | Stream] | None = None,
     min_utc_ns: int | None = None,
     max_utc_ns: int | None = None,
+    allow_partial_cache: bool | None = None,
 ) -> list[VerifiedChunkRef]:
-    """Load and prune verified chunks using an MCP export revision manifest on the same host."""
+    """Load and prune verified chunks across publisher mcp-export and portable Go MCP download caches."""
+    export_root = Path(export_root)
     if revision_manifest_path is None:
         latest = json.loads((export_root / "latest.json").read_text(encoding="utf-8"))
         revision_manifest_path = export_root / str(latest["manifest_rel_path"])
-    manifest = json.loads(revision_manifest_path.read_text(encoding="utf-8"))
+        manifest_bytes = revision_manifest_path.read_bytes()
+        expected_sha = latest.get("manifest_sha256")
+        if expected_sha and hashlib.sha256(manifest_bytes).hexdigest() != str(expected_sha):
+            raise RecorderArtifactError(
+                f"Manifest sha256 mismatch in {revision_manifest_path}"
+            )
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+    else:
+        manifest = json.loads(Path(revision_manifest_path).read_text(encoding="utf-8"))
     archive_targets = {
         tid: Path(str(info["local_path"]))
         for tid, info in manifest.get("archive_targets", {}).items()
@@ -431,12 +628,15 @@ def load_mcp_export_chunks(
         part_market = str(part.get("market", ""))
         if not _partition_matches_market_filter(part_market, market_filter):
             continue
-        chunks_url = str(part["files"]["chunks_jsonl"]["url_path"])
-        rel = chunks_url.removeprefix("export/")
-        chunks_jsonl = export_root / rel
-        if not chunks_jsonl.is_file():
+        chunks_jsonl, layout = _resolve_chunks_index_for_partition(export_root, part)
+        if chunks_jsonl is None or not chunks_jsonl.is_file():
             continue
-        active_roots = _resolve_candidate_archive_roots(manifest, part_market, str(part["partition_id"]))
+        partial_ok = (layout == "go_local_cache") if allow_partial_cache is None else bool(allow_partial_cache)
+        active_roots = (
+            _resolve_candidate_archive_roots(manifest, part_market, str(part["partition_id"]))
+            if layout != "go_local_cache"
+            else []
+        )
         with chunks_jsonl.open("r", encoding="utf-8") as fh:
             for line in fh:
                 if not line.strip():
@@ -464,20 +664,27 @@ def load_mcp_export_chunks(
                 artifact: Path | None = None
                 sid = row.get("storage_id")
                 t_rel = row.get("target_relative_path")
-                if sid and t_rel and str(sid) in archive_targets:
-                    cand = archive_targets[str(sid)] / str(t_rel)
-                    if cand.is_file():
-                        artifact = cand
+                if sid and t_rel:
+                    go_storage_cand = export_root / "storage" / str(sid) / str(t_rel)
+                    if go_storage_cand.is_file():
+                        artifact = go_storage_cand
+                if artifact is None and layout != "go_local_cache":
+                    if sid and t_rel and str(sid) in archive_targets:
+                        cand = archive_targets[str(sid)] / str(t_rel)
+                        if cand.is_file():
+                            artifact = cand
+                    if artifact is None:
+                        for ar in active_roots:
+                            mfile = ar / "manifests" / f"{cid}.manifest.json"
+                            if mfile.is_file():
+                                mdoc = json.loads(mfile.read_text(encoding="utf-8"))
+                                cand = ar / str(mdoc["relative_path"])
+                                if cand.is_file():
+                                    artifact = cand
+                                    break
                 if artifact is None:
-                    for ar in active_roots:
-                        mfile = ar / "manifests" / f"{cid}.manifest.json"
-                        if mfile.is_file():
-                            mdoc = json.loads(mfile.read_text(encoding="utf-8"))
-                            cand = ar / str(mdoc["relative_path"])
-                            if cand.is_file():
-                                artifact = cand
-                                break
-                if artifact is None:
+                    if partial_ok:
+                        continue
                     raise RecorderArtifactError(
                         f"Sealed artifact for ready chunk {cid} not found on archive or active roots"
                     )
@@ -519,7 +726,7 @@ def read_recorder_events(
         if stream_filter is not None
         else None
     )
-    raw_items: list[tuple[int, int, FeedEvent]] = []
+    raw_items: list[tuple[int, int, int | None, FeedEvent]] = []
     ordinal = 0
     for chunk in chunks:
         for env in iter_raw_chunk_records(chunk, verify_hashes=verify_hashes):
@@ -556,7 +763,7 @@ def read_recorder_events(
                     continue
                 if norm_stream_filter and item.stream.value not in norm_stream_filter:
                     continue
-                raw_items.append((env.receive_time_utc_ns, ordinal, item))
+                raw_items.append((env.receive_time_utc_ns, ordinal, env.connection_generation, item))
                 ordinal += 1
 
     raw_items.sort(key=lambda tup: (tup[0], tup[1]))
@@ -565,19 +772,21 @@ def read_recorder_events(
     seq = 0
     from dataclasses import replace
 
-    for ts_ns, _, ev in raw_items:
-        if isinstance(ev, BookTickerEvent) and "sequence_gap" in ev.quality_flags:
+    for ts_ns, _, conn_gen, ev in raw_items:
+        bad_flags = [f for f in getattr(ev, "quality_flags", ()) if _is_bad_quality_flag(f)]
+        if bad_flags and not isinstance(ev, StreamHealthEvent):
             seq += 1
             out.append(
                 StreamHealthEvent(
                     venue=ev.venue,
                     market=ev.market,
                     symbol=ev.symbol,
-                    stream=Stream.BOOK_TICKER,
+                    stream=ev.stream,
                     status="GAP",
-                    reason="recorder_sequence_gap",
+                    reason=f"recorder_{bad_flags[0]}",
                     observed_time_utc_ns=ts_ns,
                     delivery_seq=seq,
+                    connection_generation=conn_gen,
                     source=ev.source,
                 )
             )
@@ -729,13 +938,51 @@ class AggTradeDeduplicator:
 
 
 class L2SequenceBridge:
-    """Spot & USD-M L2 snapshot+diff_depth bridge with explicit awaiting-first-diff vs bridged state."""
+    """Spot & USD-M L2 snapshot+diff_depth bridge with quality propagation, idempotency, and trusted snapshot bounds."""
 
     def __init__(self) -> None:
         self.synced = False
         self.bridged = False
         self.last_update_id: int | None = None
         self.gaps_detected = 0
+        self.last_gap_reason: str | None = None
+        self.trusted_bid_floor: Decimal | None = None
+        self.trusted_ask_ceiling: Decimal | None = None
+        self.isolated_deep_bids: dict[Decimal, Decimal] = {}
+        self.isolated_deep_asks: dict[Decimal, Decimal] = {}
+        self.isolated_provenance: list[str] = []
+        self.incomplete_top_k: bool = False
+        self._live_bids: dict[Decimal, Decimal] = {}
+        self._live_asks: dict[Decimal, Decimal] = {}
+        self._snapshot_bid_count: int = 0
+        self._snapshot_ask_count: int = 0
+        self._last_accepted_packet: tuple[int, int, int | None, str | None] | None = None
+
+    @staticmethod
+    def _packet_digest(
+        bids: Iterable[tuple[Decimal, Decimal]] | None,
+        asks: Iterable[tuple[Decimal, Decimal]] | None,
+    ) -> str | None:
+        if bids is None and asks is None:
+            return None
+        nb = tuple((str(Decimal(p)), str(Decimal(q))) for p, q in (bids or ()))
+        na = tuple((str(Decimal(p)), str(Decimal(q))) for p, q in (asks or ()))
+        return hashlib.sha256(json.dumps([nb, na], separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
+    def trusted_band_summary(self) -> dict[str, Any]:
+        return {
+            "synced": self.synced,
+            "bridged": self.bridged,
+            "last_update_id": self.last_update_id,
+            "trusted_bid_floor": str(self.trusted_bid_floor) if self.trusted_bid_floor is not None else None,
+            "trusted_ask_ceiling": str(self.trusted_ask_ceiling) if self.trusted_ask_ceiling is not None else None,
+            "isolated_deep_bids": [[str(p), str(q)] for p, q in sorted(self.isolated_deep_bids.items(), reverse=True)],
+            "isolated_deep_asks": [[str(p), str(q)] for p, q in sorted(self.isolated_deep_asks.items())],
+            "isolated_provenance": list(self.isolated_provenance),
+            "incomplete_top_k": self.incomplete_top_k,
+            "gaps_detected": self.gaps_detected,
+            "last_gap_reason": self.last_gap_reason,
+        }
 
     def make_clear_deltas(self, instrument_id: Any, ts_event: int, ts_init: int) -> Any:
         from nautilus_trader.model import (
@@ -785,12 +1032,26 @@ class L2SequenceBridge:
         self.synced = False
         self.bridged = False
         self.last_update_id = int(last_update_id)
+        self.last_gap_reason = None
+        self.isolated_deep_bids.clear()
+        self.isolated_deep_asks.clear()
+        self.isolated_provenance.clear()
+        self.incomplete_top_k = False
+        self._last_accepted_packet = None
         p_dp = instrument.price_precision
         s_dp = instrument.size_precision
+        bid_map = {Decimal(p): Decimal(q) for p, q in bids if Decimal(q) > 0}
+        ask_map = {Decimal(p): Decimal(q) for p, q in asks if Decimal(q) > 0}
+        self._live_bids = dict(bid_map)
+        self._live_asks = dict(ask_map)
+        self._snapshot_bid_count = len(bid_map)
+        self._snapshot_ask_count = len(ask_map)
+        self.trusted_bid_floor = min(bid_map) if bid_map else None
+        self.trusted_ask_ceiling = max(ask_map) if ask_map else None
         entries: list[tuple[OrderSide, Decimal, Decimal]] = [
-            (OrderSide.BUY, Decimal(p), Decimal(q)) for p, q in bids if Decimal(q) > 0
+            (OrderSide.BUY, p, q) for p, q in bid_map.items()
         ] + [
-            (OrderSide.SELL, Decimal(p), Decimal(q)) for p, q in asks if Decimal(q) > 0
+            (OrderSide.SELL, p, q) for p, q in ask_map.items()
         ]
         deltas = [
             OrderBookDelta(
@@ -825,18 +1086,36 @@ class L2SequenceBridge:
         self.bridged = False
         self.gaps_detected += 1
         clear = self.make_clear_deltas(instrument.id, ts_event, ts_init)
-        self.last_update_id = None
+        self.reset()
         return clear
 
     def reset(self) -> None:
         self.synced = False
         self.bridged = False
         self.last_update_id = None
+        self.trusted_bid_floor = None
+        self.trusted_ask_ceiling = None
+        self.isolated_deep_bids.clear()
+        self.isolated_deep_asks.clear()
+        self.isolated_provenance.clear()
+        self.incomplete_top_k = False
+        self._live_bids.clear()
+        self._live_asks.clear()
+        self._snapshot_bid_count = 0
+        self._snapshot_ask_count = 0
+        self._last_accepted_packet = None
 
-    def seed_snapshot_id(self, last_update_id: int) -> None:
-        self.synced = False
-        self.bridged = False
+    def seed_snapshot_id(
+        self,
+        last_update_id: int,
+        *,
+        trusted_bid_floor: Decimal | None = None,
+        trusted_ask_ceiling: Decimal | None = None,
+    ) -> None:
+        self.reset()
         self.last_update_id = int(last_update_id)
+        self.trusted_bid_floor = trusted_bid_floor
+        self.trusted_ask_ceiling = trusted_ask_ceiling
 
     def step_sequence(
         self,
@@ -846,21 +1125,37 @@ class L2SequenceBridge:
         final_update_id: int,
         previous_final_update_id: int | None,
         quality_flags: tuple[str, ...] = (),
+        bids: Iterable[tuple[Decimal, Decimal]] | None = None,
+        asks: Iterable[tuple[Decimal, Decimal]] | None = None,
     ) -> tuple[bool, bool]:
-        """Validate & advance L2 sequence state matching Binance / Nautilus `sync.rs`.
+        """Validate & advance L2 sequence state matching Binance / Projection / Nautilus contracts.
 
         Returns ``(apply_levels, gap_detected)``.
-        - Spot unlinked/linked: ignore `u <= prev`, GAP if `U > prev + 1`.
-        - USD-M unlinked: ignore `u < prev`, GAP if `U > prev` (must cover `prev` via `U <= lastUpdateId <= u`);
-          when `u == prev`, marks bridged+synced while suppressing level changes already inside snapshot.
-        - USD-M linked: strictly require `pu == prev` (both missing `pu` and mismatched `pu` declare GAP).
+        - Any drop/gap/malformed quality flag clears state and returns ``(False, True)``.
+        - Verbatim re-transmission immediately following acceptance is idempotent ``(False, False)``
+          while staying ``synced=True``; same-UID different content triggers a conflict gap.
+        - USD-M seam ``u == lastUpdateId`` bridges cleanly without double-applying in-band snapshot
+          levels, while isolating strictly deeper levels with unknown-domain provenance.
         """
-        if "sequence_gap" in quality_flags:
+        bad_flags = [f for f in quality_flags if _is_bad_quality_flag(f)]
+        if bad_flags:
             self.gaps_detected += 1
+            self.last_gap_reason = str(bad_flags[0])
             self.reset()
             return False, True
         if self.last_update_id is None:
             return False, False
+
+        pkt_digest = self._packet_digest(bids, asks)
+        if self.bridged and self._last_accepted_packet is not None:
+            prev_U, prev_u, prev_pu, prev_dig = self._last_accepted_packet
+            if int(first_update_id) == prev_U and int(final_update_id) == prev_u and previous_final_update_id == prev_pu:
+                if pkt_digest is None or prev_dig is None or pkt_digest == prev_dig:
+                    return False, False
+                self.gaps_detected += 1
+                self.last_gap_reason = "uid_content_conflict"
+                self.reset()
+                return False, True
 
         snap_or_prev = self.last_update_id
         if not self.bridged:
@@ -869,17 +1164,33 @@ class L2SequenceBridge:
                     return False, False
                 if first_update_id > snap_or_prev:
                     self.gaps_detected += 1
+                    self.last_gap_reason = "usdm_initial_first_update_above_snapshot"
                     self.reset()
                     return False, True
                 self.bridged = True
                 self.synced = True
+                self._last_accepted_packet = (int(first_update_id), int(final_update_id), previous_final_update_id, pkt_digest)
                 if final_update_id == snap_or_prev:
+                    # Isolate any strictly deeper levels outside finite snapshot bounds without double-applying snapshot band.
+                    for p, q in (bids or ()):
+                        pd, qd = Decimal(p), Decimal(q)
+                        if qd > 0 and self.trusted_bid_floor is not None and pd < self.trusted_bid_floor:
+                            self.isolated_deep_bids[pd] = qd
+                            if "usdm_seam_beyond_snapshot_trusted_band" not in self.isolated_provenance:
+                                self.isolated_provenance.append("usdm_seam_beyond_snapshot_trusted_band")
+                    for p, q in (asks or ()):
+                        pd, qd = Decimal(p), Decimal(q)
+                        if qd > 0 and self.trusted_ask_ceiling is not None and pd > self.trusted_ask_ceiling:
+                            self.isolated_deep_asks[pd] = qd
+                            if "usdm_seam_beyond_snapshot_trusted_band" not in self.isolated_provenance:
+                                self.isolated_provenance.append("usdm_seam_beyond_snapshot_trusted_band")
                     return False, False
             else:
                 if final_update_id <= snap_or_prev:
                     return False, False
                 if first_update_id > snap_or_prev + 1:
                     self.gaps_detected += 1
+                    self.last_gap_reason = "spot_initial_first_update_gap"
                     self.reset()
                     return False, True
                 self.bridged = True
@@ -888,6 +1199,7 @@ class L2SequenceBridge:
             if market == Market.USDM:
                 if previous_final_update_id is None or previous_final_update_id != snap_or_prev:
                     self.gaps_detected += 1
+                    self.last_gap_reason = "usdm_pu_mismatch"
                     self.reset()
                     return False, True
                 if final_update_id <= snap_or_prev:
@@ -897,10 +1209,12 @@ class L2SequenceBridge:
                     return False, False
                 if first_update_id > snap_or_prev + 1:
                     self.gaps_detected += 1
+                    self.last_gap_reason = "spot_sequence_gap"
                     self.reset()
                     return False, True
 
         self.last_update_id = int(final_update_id)
+        self._last_accepted_packet = (int(first_update_id), int(final_update_id), previous_final_update_id, pkt_digest)
         return True, False
 
     def apply_depth_update(
@@ -929,6 +1243,8 @@ class L2SequenceBridge:
             RecordFlag,
         )
 
+        bids_list = list(bids)
+        asks_list = list(asks)
         prev_uid_for_clear = self.last_update_id
         apply_levels, gap_detected = self.step_sequence(
             market=market,
@@ -936,6 +1252,8 @@ class L2SequenceBridge:
             final_update_id=final_update_id,
             previous_final_update_id=previous_final_update_id,
             quality_flags=quality_flags,
+            bids=bids_list,
+            asks=asks_list,
         )
         if gap_detected:
             from nautilus_trader.model import (
@@ -966,10 +1284,27 @@ class L2SequenceBridge:
         p_dp = instrument.price_precision
         s_dp = instrument.size_precision
         raw_changes: list[tuple[OrderSide, Decimal, Decimal]] = [
-            (OrderSide.BUY, Decimal(p), Decimal(q)) for p, q in bids
+            (OrderSide.BUY, Decimal(p), Decimal(q)) for p, q in bids_list
         ] + [
-            (OrderSide.SELL, Decimal(p), Decimal(q)) for p, q in asks
+            (OrderSide.SELL, Decimal(p), Decimal(q)) for p, q in asks_list
         ]
+        # Track live visible book & detect top-K exhaustion past finite snapshot trusted boundary
+        for p, q in bids_list:
+            pd, qd = Decimal(p), Decimal(q)
+            if qd == 0:
+                self._live_bids.pop(pd, None)
+                if self.trusted_bid_floor is not None and pd >= self.trusted_bid_floor and len(self._live_bids) < min(self._snapshot_bid_count, 5):
+                    self.incomplete_top_k = True
+            else:
+                self._live_bids[pd] = qd
+        for p, q in asks_list:
+            pd, qd = Decimal(p), Decimal(q)
+            if qd == 0:
+                self._live_asks.pop(pd, None)
+                if self.trusted_ask_ceiling is not None and pd <= self.trusted_ask_ceiling and len(self._live_asks) < min(self._snapshot_ask_count, 5):
+                    self.incomplete_top_k = True
+            else:
+                self._live_asks[pd] = qd
         if not raw_changes:
             return None, False
 
@@ -1203,6 +1538,7 @@ __all__ = [
     "bmd_mark_price_to_nautilus",
     "bmd_reference_to_custom_data",
     "events_to_nautilus_data",
+    "inspect_recorder_cache",
     "iter_raw_chunk_records",
     "load_mcp_export_chunks",
     "load_partition_chunks",

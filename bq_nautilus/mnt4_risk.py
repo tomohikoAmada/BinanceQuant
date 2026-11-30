@@ -5,13 +5,20 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
-import fcntl
 import json
 import os
 from pathlib import Path
 import sqlite3
 import time
 from typing import Any, Literal, Mapping, Sequence
+
+
+def _import_fcntl() -> Any:
+    try:
+        import fcntl
+    except ImportError as exc:
+        raise RuntimeError("SingleKeyedProcessLock requires POSIX fcntl (Linux/macOS)") from exc
+    return fcntl
 
 
 class SingleInstanceLockError(RuntimeError):
@@ -53,10 +60,11 @@ class SingleKeyedProcessLock:
         self._fd: int | None = None
 
     def acquire(self) -> dict[str, Any]:
+        fcntl_mod = _import_fcntl()
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl_mod.flock(fd, fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB)
         except BlockingIOError as exc:
             os.close(fd)
             holder = self.inspect_holder()
@@ -89,8 +97,9 @@ class SingleKeyedProcessLock:
 
     def release(self) -> None:
         if self._fd is not None:
+            fcntl_mod = _import_fcntl()
             try:
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
+                fcntl_mod.flock(self._fd, fcntl_mod.LOCK_UN)
             finally:
                 os.close(self._fd)
                 self._fd = None
@@ -216,6 +225,7 @@ class PersistentUtcRiskStateStore:
                 external_cashflow_usdt TEXT NOT NULL DEFAULT '0',
                 realized_pnl_usdt TEXT NOT NULL DEFAULT '0',
                 mark_unrealized_pnl_usdt TEXT NOT NULL DEFAULT '0',
+                rollover_unrealized_baseline_usdt TEXT NOT NULL DEFAULT '0',
                 usdt_fees_paid TEXT NOT NULL DEFAULT '0',
                 kill_switch_active INTEGER NOT NULL DEFAULT 0,
                 kill_switch_reason TEXT,
@@ -292,6 +302,10 @@ class PersistentUtcRiskStateStore:
             )
             """
         )
+        try:
+            c.execute("ALTER TABLE risk_meta ADD COLUMN rollover_unrealized_baseline_usdt TEXT NOT NULL DEFAULT '0'")
+        except sqlite3.OperationalError:
+            pass
         row = c.execute("SELECT * FROM risk_meta WHERE id = 1").fetchone()
         if row is None:
             c.execute(
@@ -299,8 +313,8 @@ class PersistentUtcRiskStateStore:
                 INSERT INTO risk_meta (
                     id, environment, account_id, trader_id, utc_day,
                     day_start_equity_usdt, external_cashflow_usdt, realized_pnl_usdt,
-                    mark_unrealized_pnl_usdt, usdt_fees_paid, kill_switch_active
-                ) VALUES (1, ?, ?, ?, ?, ?, '0', '0', '0', '0', 0)
+                    mark_unrealized_pnl_usdt, rollover_unrealized_baseline_usdt, usdt_fees_paid, kill_switch_active
+                ) VALUES (1, ?, ?, ?, ?, ?, '0', '0', '0', '0', '0', 0)
                 """,
                 (self.environment, self.account_id, self.trader_id, utc_day, str(starting_equity_usdt)),
             )
@@ -323,11 +337,12 @@ class PersistentUtcRiskStateStore:
 
     def marked_equity_usdt(self) -> Decimal:
         m = self.get_meta()
+        unrealized_since_day_start = _d(m["mark_unrealized_pnl_usdt"]) - _d(m.get("rollover_unrealized_baseline_usdt"))
         return (
             _d(m["day_start_equity_usdt"])
             + _d(m["external_cashflow_usdt"])
             + _d(m["realized_pnl_usdt"])
-            + _d(m["mark_unrealized_pnl_usdt"])
+            + unrealized_since_day_start
             - _d(m["usdt_fees_paid"])
         )
 
@@ -373,7 +388,9 @@ class PersistentUtcRiskStateStore:
         )
 
     def rollover_utc_day(self, new_utc_day: str, *, mark_reconciled: bool = False) -> None:
+        m = self.get_meta()
         eq = self.marked_equity_usdt()
+        cur_unrealized = _d(m["mark_unrealized_pnl_usdt"])
         self._conn.execute(
             """
             UPDATE risk_meta SET
@@ -382,12 +399,102 @@ class PersistentUtcRiskStateStore:
                 external_cashflow_usdt = '0',
                 realized_pnl_usdt = '0',
                 usdt_fees_paid = '0',
-                mark_unrealized_pnl_usdt = '0',
+                rollover_unrealized_baseline_usdt = ?,
                 last_reconciled_utc_day = CASE WHEN ? THEN ? ELSE last_reconciled_utc_day END
             WHERE id = 1
             """,
-            (new_utc_day, str(eq), 1 if mark_reconciled else 0, new_utc_day),
+            (new_utc_day, str(eq), str(cur_unrealized), 1 if mark_reconciled else 0, new_utc_day),
         )
+
+    def snapshot_state(self) -> dict[str, Any]:
+        """Export deterministic serialized ledger checkpoint (for hourly boundary continuity & replay)."""
+        m = self.get_meta()
+        pos_rows = [dict(r) for r in self._conn.execute("SELECT * FROM positions ORDER BY market, symbol").fetchall()]
+        order_rows = [dict(r) for r in self._conn.execute("SELECT * FROM open_orders ORDER BY client_order_id").fetchall()]
+        fee_rows = [dict(r) for r in self._conn.execute("SELECT * FROM asset_fees ORDER BY asset").fetchall()]
+        return {
+            "meta": m,
+            "positions": pos_rows,
+            "open_orders": order_rows,
+            "asset_fees": fee_rows,
+            "marked_equity_usdt": str(self.marked_equity_usdt()),
+        }
+
+    def restore_snapshot(self, snap: dict[str, Any]) -> None:
+        """Restore persistent SQLite ledger from a verified hour-start checkpoint."""
+        m = snap["meta"]
+        c = self._conn
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            c.execute(
+                """
+                UPDATE risk_meta SET
+                    utc_day = ?,
+                    day_start_equity_usdt = ?,
+                    external_cashflow_usdt = ?,
+                    realized_pnl_usdt = ?,
+                    mark_unrealized_pnl_usdt = ?,
+                    rollover_unrealized_baseline_usdt = ?,
+                    usdt_fees_paid = ?,
+                    kill_switch_active = ?,
+                    kill_switch_reason = ?,
+                    last_reconciled_utc_day = ?,
+                    last_reconcile_ts_ns = ?
+                WHERE id = 1
+                """,
+                (
+                    m["utc_day"],
+                    str(m["day_start_equity_usdt"]),
+                    str(m.get("external_cashflow_usdt", "0")),
+                    str(m.get("realized_pnl_usdt", "0")),
+                    str(m.get("mark_unrealized_pnl_usdt", "0")),
+                    str(m.get("rollover_unrealized_baseline_usdt", "0")),
+                    str(m.get("usdt_fees_paid", "0")),
+                    int(m.get("kill_switch_active", 0)),
+                    m.get("kill_switch_reason"),
+                    m.get("last_reconciled_utc_day"),
+                    m.get("last_reconcile_ts_ns"),
+                ),
+            )
+            c.execute("DELETE FROM positions")
+            for p in snap.get("positions", []):
+                c.execute(
+                    "INSERT INTO positions (market, symbol, signed_qty, avg_entry_price) VALUES (?, ?, ?, ?)",
+                    (p["market"], p["symbol"], str(p["signed_qty"]), str(p["avg_entry_price"])),
+                )
+            c.execute("DELETE FROM open_orders")
+            for o in snap.get("open_orders", []):
+                c.execute(
+                    """
+                    INSERT INTO open_orders (
+                        client_order_id, market, symbol, side, order_type, qty, leaves_qty,
+                        reduce_only, close_position, state, updated_ts_ns
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        o["client_order_id"],
+                        o["market"],
+                        o["symbol"],
+                        o["side"],
+                        o["order_type"],
+                        str(o["qty"]),
+                        str(o["leaves_qty"]),
+                        int(o.get("reduce_only", 0)),
+                        int(o.get("close_position", 0)),
+                        o["state"],
+                        int(o.get("updated_ts_ns", 0)),
+                    ),
+                )
+            c.execute("DELETE FROM asset_fees")
+            for af in snap.get("asset_fees", []):
+                c.execute(
+                    "INSERT INTO asset_fees (asset, total_fee) VALUES (?, ?)",
+                    (af["asset"], str(af["total_fee"])),
+                )
+            c.execute("COMMIT")
+        except Exception:
+            c.execute("ROLLBACK")
+            raise
 
     def get_position(self, market: str, symbol: str) -> tuple[Decimal, Decimal]:
         row = self._conn.execute(
@@ -419,9 +526,10 @@ class PersistentUtcRiskStateStore:
         price: Decimal,
         fee: Decimal = Decimal(0),
         fee_asset: str = "USDT",
+        fee_quote_conversion_rate: Decimal | None = None,
         ts_ns: int | None = None,
     ) -> bool:
-        """Record trade execution idempotently keyed by (market, symbol, trade_id); updates pos & PnL once."""
+        """Record trade execution idempotently keyed by (market, symbol, trade_id); updates pos, leaves_qty & PnL atomically."""
         qty_d = _d(qty)
         px_d = _d(price)
         fee_d = _d(fee)
@@ -482,7 +590,27 @@ class PersistentUtcRiskStateStore:
                     """,
                     (fee_asset, str(prev_af + fee_d)),
                 )
-            usdt_fee_add = fee_d if fee_asset == "USDT" else Decimal(0)
+            if fee_asset == "USDT":
+                usdt_fee_add = fee_d
+            elif fee_quote_conversion_rate is not None:
+                usdt_fee_add = fee_d * _d(fee_quote_conversion_rate)
+            else:
+                usdt_fee_add = Decimal(0)
+
+            open_row = c.execute(
+                "SELECT leaves_qty FROM open_orders WHERE client_order_id = ?",
+                (client_order_id,),
+            ).fetchone()
+            if open_row is not None:
+                new_leaves = max(Decimal(0), _d(open_row["leaves_qty"]) - qty_d)
+                if new_leaves <= 0:
+                    c.execute("DELETE FROM open_orders WHERE client_order_id = ?", (client_order_id,))
+                else:
+                    c.execute(
+                        "UPDATE open_orders SET leaves_qty = ?, state = 'PARTIALLY_FILLED', updated_ts_ns = ? WHERE client_order_id = ?",
+                        (str(new_leaves), now, client_order_id),
+                    )
+
             m = dict(c.execute("SELECT realized_pnl_usdt, usdt_fees_paid FROM risk_meta WHERE id = 1").fetchone())
             c.execute(
                 "UPDATE risk_meta SET realized_pnl_usdt = ?, usdt_fees_paid = ? WHERE id = 1",
@@ -590,6 +718,7 @@ class SynchronousRiskGate:
         qty: Decimal,
         reference_price: Decimal,
         previous_qty: Decimal | None = None,
+        client_order_id: str | None = None,
         reduce_only: bool = False,
         close_position: bool = False,
         now_utc_day: str | None = None,
@@ -632,6 +761,13 @@ class SynchronousRiskGate:
         if qty_d <= 0 and not close_position:
             return _ret(False, "NON_POSITIVE_QTY", False)
 
+        other_open = [
+            o
+            for o in self.store.list_open_orders(symbol=symbol)
+            if o["market"] == market and (client_order_id is None or o["client_order_id"] != client_order_id)
+        ]
+        reserved_same_side = sum((_d(o["leaves_qty"]) for o in other_open if o["side"] == side), Decimal(0))
+
         effective_delta = qty_d if side == "BUY" else -qty_d
         if command_kind == "MODIFY":
             prev_d = _d(previous_qty)
@@ -640,14 +776,18 @@ class SynchronousRiskGate:
                 # Shrinking an open order never increases max position exposure
                 return _ret(True, "MODIFY_SHRINKS_EXPOSURE", True)
             effective_qty_for_pos = qty_d
-            next_pos = cur_pos + (qty_d if side == "BUY" else -qty_d)
+            worst_same_side_total = reserved_same_side + qty_d
         else:
             effective_qty_for_pos = qty_d
-            next_pos = cur_pos + effective_delta
+            worst_same_side_total = reserved_same_side + qty_d
 
-        # A command is strictly risk-reducing only when flatting/reducing existing position without crossing zero
+        next_pos = cur_pos + effective_delta
+        worst_pos = cur_pos + (worst_same_side_total if side == "BUY" else -worst_same_side_total)
+
+        # A command is strictly risk-reducing ONLY against net remaining unreserved reducible position!
         is_opposite = (cur_pos > 0 and side == "SELL") or (cur_pos < 0 and side == "BUY")
-        is_pure_reduction = cur_pos != 0 and is_opposite and (close_position or (qty_d <= abs(cur_pos)))
+        available_reducible = max(Decimal(0), abs(cur_pos) - reserved_same_side) if is_opposite else Decimal(0)
+        is_pure_reduction = cur_pos != 0 and is_opposite and (close_position or (qty_d <= available_reducible))
         increases_or_flips = not is_pure_reduction
         if command_kind == "MODIFY" and _d(previous_qty) > 0 and qty_d > _d(previous_qty) and not is_pure_reduction:
             increases_or_flips = True
@@ -661,6 +801,8 @@ class SynchronousRiskGate:
             return _ret(False, "DAILY_RECONCILIATION_INCOMPLETE", False)
 
         if (reduce_only or close_position) and not is_pure_reduction:
+            if is_opposite and reserved_same_side > 0:
+                return _ret(False, "REDUCE_ONLY_EXCEEDS_AVAILABLE_POSITION", False)
             return _ret(False, "REDUCE_ONLY_WOULD_NOT_REDUCE_POSITION", False)
 
         # Manual Kill Switch and UTC Daily Loss Lock block ALL non-reducing orders (including modify qty-up & reversals!)
@@ -680,13 +822,9 @@ class SynchronousRiskGate:
         if market == "SPOT" and not self.config.allow_short_spot and next_pos < 0:
             return _ret(False, f"SPOT_SHORT_BLOCKED:{next_pos}", False)
 
-        # Cross-check unexecuted open BUY orders for SPOT cash/short semantics (prevents phantom sell of unfilled buy)
+        # Cross-check open SELL leaves against settled Spot position
         if market == "SPOT" and side == "SELL":
-            open_sell_reserved = sum(
-                (_d(o["leaves_qty"]) for o in self.store.list_open_orders(symbol=symbol) if o["side"] == "SELL" and o["market"] == "SPOT"),
-                Decimal(0),
-            )
-            if cur_pos - open_sell_reserved < qty_d and not self.config.allow_short_spot:
+            if cur_pos - reserved_same_side < qty_d and not self.config.allow_short_spot:
                 return _ret(False, "SPOT_SELL_EXCEEDS_SETTLED_POSITION", False)
 
         notional = effective_qty_for_pos * _d(reference_price)
@@ -694,8 +832,8 @@ class SynchronousRiskGate:
             return _ret(False, f"ORDER_NOTIONAL_LIMIT:{notional}>{self.config.max_order_notional_usdt}", False)
 
         max_pos = self.config.max_abs_position_qty.get(symbol)
-        if max_pos is not None and abs(next_pos) > _d(max_pos):
-            return _ret(False, f"MAX_ABS_POSITION:{abs(next_pos)}>{max_pos}", False)
+        if max_pos is not None and (abs(next_pos) > _d(max_pos) or abs(worst_pos) > _d(max_pos)):
+            return _ret(False, f"MAX_ABS_POSITION:{abs(worst_pos)}>{max_pos}", False)
 
         open_orders = self.store.list_open_orders()
         if command_kind == "SUBMIT" and len(open_orders) >= self.config.max_open_orders:
@@ -705,14 +843,25 @@ class SynchronousRiskGate:
 
 
 class RiskGuardedStrategyMixin:
-    """Synchronous pre-trade enforcement mixin for Nautilus Strategy classes (not a passive observer)."""
+    """Synchronous pre-trade enforcement mixin for Nautilus Strategy classes (blocks unguarded direct calls)."""
 
     def _init_risk_gate(self, gate: SynchronousRiskGate, *, market: str, symbol: str) -> None:
         self._risk_gate = gate
         self._risk_market = market
         self._risk_symbol = symbol
+        self._in_guarded_dispatch = False
         self.risk_rejections: list[dict[str, Any]] = []
         self.allowed_risk_actions: list[dict[str, Any]] = []
+
+    def submit_order(self, order: Any, *args: Any, **kwargs: Any) -> Any:
+        if hasattr(self, "_risk_gate") and not getattr(self, "_in_guarded_dispatch", False):
+            raise PermissionError("Direct submit_order() blocked when RiskGuardedStrategyMixin is active; use submit_guarded_order()")
+        return super().submit_order(order, *args, **kwargs)  # type: ignore[misc]
+
+    def modify_order(self, order: Any, *args: Any, **kwargs: Any) -> Any:
+        if hasattr(self, "_risk_gate") and not getattr(self, "_in_guarded_dispatch", False):
+            raise PermissionError("Direct modify_order() blocked when RiskGuardedStrategyMixin is active; use modify_guarded_order()")
+        return super().modify_order(order, *args, **kwargs)  # type: ignore[misc]
 
     def submit_guarded_order(
         self,
@@ -734,6 +883,7 @@ class RiskGuardedStrategyMixin:
             side=side,
             qty=qty,
             reference_price=reference_price,
+            client_order_id=str(order.client_order_id),
             reduce_only=reduce_only,
             close_position=close_position,
             now_utc_day=now_utc_day,
@@ -764,14 +914,18 @@ class RiskGuardedStrategyMixin:
             ts_ns=int(self.clock.timestamp_ns()),
         )
         self.allowed_risk_actions.append({"kind": "SUBMIT", "client_order_id": str(order.client_order_id), "reason": dec.reason})
-        if exec_client_id is not None and params is not None:
-            self.submit_order(order, client_id=exec_client_id, params=params)
-        elif exec_client_id is not None:
-            self.submit_order(order, client_id=exec_client_id)
-        elif params is not None:
-            self.submit_order(order, params=params)
-        else:
-            self.submit_order(order)
+        self._in_guarded_dispatch = True
+        try:
+            if exec_client_id is not None and params is not None:
+                self.submit_order(order, client_id=exec_client_id, params=params)
+            elif exec_client_id is not None:
+                self.submit_order(order, client_id=exec_client_id)
+            elif params is not None:
+                self.submit_order(order, params=params)
+            else:
+                self.submit_order(order)
+        finally:
+            self._in_guarded_dispatch = False
         return dec
 
     def modify_guarded_order(
@@ -793,6 +947,7 @@ class RiskGuardedStrategyMixin:
             side=side,
             qty=new_quantity,
             previous_qty=old_qty,
+            client_order_id=str(order.client_order_id),
             reference_price=reference_price,
             reduce_only=bool(getattr(order, "is_reduce_only", False)),
             now_utc_day=now_utc_day,
@@ -809,13 +964,30 @@ class RiskGuardedStrategyMixin:
                 }
             )
             return dec
+        self._risk_gate.store.upsert_open_order(
+            client_order_id=str(order.client_order_id),
+            market=self._risk_market,
+            symbol=self._risk_symbol,
+            side=side,
+            order_type=type(order).__name__,
+            qty=_d(new_quantity),
+            leaves_qty=_d(new_quantity),
+            reduce_only=bool(getattr(order, "is_reduce_only", False)),
+            close_position=False,
+            state="MODIFIED",
+            ts_ns=int(self.clock.timestamp_ns()),
+        )
         from nautilus_trader.model import Quantity
 
         q = Quantity.from_str(str(new_quantity))
-        if exec_client_id is not None:
-            self.modify_order(order.client_order_id, quantity=q, price=new_price, client_id=exec_client_id)
-        else:
-            self.modify_order(order.client_order_id, quantity=q, price=new_price)
+        self._in_guarded_dispatch = True
+        try:
+            if exec_client_id is not None:
+                self.modify_order(order.client_order_id, quantity=q, price=new_price, client_id=exec_client_id)
+            else:
+                self.modify_order(order.client_order_id, quantity=q, price=new_price)
+        finally:
+            self._in_guarded_dispatch = False
         return dec
 
     def cancel_guarded_order(self, order: Any, *, exec_client_id: Any | None = None) -> RiskDecision:

@@ -51,12 +51,101 @@ def _cap_json_bytes(obj: dict[str, Any], max_bytes: int = MAX_RESPONSE_BYTES) ->
 
 
 TOOL_SCHEMAS = [
-    {"name": "inspect_datasets", "description": "Inspect Recorder partitions, cached datasets, and LIVE_CAPABILITY_MATRIX."},
-    {"name": "export_features", "description": "Compute causal features and export features.parquet."},
-    {"name": "train_model", "description": "Train a Purged+Embargoed Walk-Forward ModelBundle (<1ms inference)."},
-    {"name": "validate_strategy", "description": "Verify strategy AST safety, BMDG parity, and causality perturbation."},
-    {"name": "run_backtest", "description": "Execute F1/F2 causal backtest with sensitivity matrix under runs/<run_id>/."},
-    {"name": "compare_runs", "description": "Compare saved backtest runs or paper reconciliation digests."},
+    {
+        "name": "inspect_datasets",
+        "description": "Inspect Recorder partitions, cached datasets, and LIVE_CAPABILITY_MATRIX.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "data_dir": {"type": "string", "description": "Directory path to inspect for dataset partitions."},
+            },
+            "additionalProperties": True,
+        },
+    },
+    {
+        "name": "export_features",
+        "description": "Compute causal features and export features.parquet.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "events": {"type": "array", "items": {"type": "object"}},
+                "partition_root": {"type": "string"},
+                "raw_records": {"type": "array", "items": {"type": "object"}},
+                "output_path": {"type": "string"},
+                "strict_receive_time": {"type": "boolean"},
+            },
+            "additionalProperties": True,
+        },
+    },
+    {
+        "name": "train_model",
+        "description": "Train a Purged+Embargoed Walk-Forward ModelBundle (<1ms inference).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "events": {"type": "array", "items": {"type": "object"}},
+                "partition_root": {"type": "string"},
+                "raw_records": {"type": "array", "items": {"type": "object"}},
+                "model_id": {"type": "string"},
+                "market": {"type": "string"},
+                "symbol": {"type": "string"},
+                "horizon_steps": {"type": "integer", "minimum": 1},
+                "n_splits": {"type": "integer", "minimum": 1},
+                "embargo_ns": {"type": "integer", "minimum": 0},
+                "feature_names": {"type": "array", "items": {"type": "string"}},
+            },
+            "additionalProperties": True,
+        },
+    },
+    {
+        "name": "validate_strategy",
+        "description": "Verify strategy AST safety, BMDG parity, and causality perturbation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_code": {"type": "string"},
+                "required_streams": {"type": "array", "items": {"type": "object"}},
+                "mode": {"type": "string", "enum": ["research", "paper", "live"]},
+                "events": {"type": "array", "items": {"type": "object"}},
+                "partition_root": {"type": "string"},
+                "raw_records": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["source_code"],
+            "additionalProperties": True,
+        },
+    },
+    {
+        "name": "run_backtest",
+        "description": "Execute F1/F2 causal backtest with sensitivity matrix under runs/<run_id>/.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "events": {"type": "array", "items": {"type": "object"}},
+                "partition_root": {"type": "string"},
+                "raw_records": {"type": "array", "items": {"type": "object"}},
+                "strategy": {"type": "string", "enum": ["btc_spot_bbo_rule", "three_stage"]},
+                "model_id": {"type": "string"},
+                "run_id": {"type": "string"},
+                "fill_mode": {"type": "string", "enum": ["F1", "F2"]},
+                "taker_fee_bps": {"type": "string"},
+                "network_rtt_ms": {"type": "number"},
+                "include_sensitivity": {"type": "boolean"},
+            },
+            "additionalProperties": True,
+        },
+    },
+    {
+        "name": "compare_runs",
+        "description": "Compare saved backtest runs or paper reconciliation digests.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run_ids": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["run_ids"],
+            "additionalProperties": True,
+        },
+    },
 ]
 
 
@@ -127,14 +216,18 @@ class QuantitativeMcpServer:
                 raise ValueError("horizon_steps must be positive")
             # Construct forward targets strictly per (market, symbol) & contiguous healthy epoch
             epochs: dict[tuple[str, str], list[list[dict[str, Any]]]] = {}
+            last_epoch_by_prod: dict[tuple[str, str], int] = {}
             for r in rows:
                 pkey = (str(r["market"]), str(r["symbol"]))
+                cur_ep = int(r.get("health_epoch", 0))
                 if not r.get("health_valid", True):
                     epochs.setdefault(pkey, []).append([])
+                    last_epoch_by_prod[pkey] = cur_ep
                     continue
                 plist = epochs.setdefault(pkey, [[]])
-                if not plist:
+                if not plist or (pkey in last_epoch_by_prod and cur_ep != last_epoch_by_prod[pkey]):
                     plist.append([])
+                last_epoch_by_prod[pkey] = cur_ep
                 plist[-1].append(r)
 
             target_mkt = str(args.get("market", rows[0]["market"] if rows else "SPOT"))
@@ -166,6 +259,9 @@ class QuantitativeMcpServer:
                 symbol=target_sym,
             )
             return _cap_json_bytes({
+                "status": report.status,
+                "promotable": report.promotable,
+                "diagnostic_only": report.diagnostic_only,
                 "model_id": bundle.model_id,
                 "schema_hash": bundle.schema_hash,
                 "trained_until_ns": report.trained_until_ns,
@@ -199,13 +295,17 @@ class QuantitativeMcpServer:
             if kind == "three_stage":
                 model_id = args.get("model_id")
                 bundle = ModelBundle.load(self._models_dir / model_id) if model_id else None
+                if bundle is not None and (bundle.metadata.diagnostic_only or not bundle.metadata.promotable):
+                    raise ValueError(f"Model {model_id} is diagnostic_only / not promotable")
                 strat: Any = ThreeStageQuantStrategy(model_bundle=bundle)
-            else:
+            elif kind == "btc_spot_bbo_rule":
                 strat = BtcSpotBboRule(
                     order_qty=Decimal(str(args.get("order_qty", "0.01"))),
                     buy_imbalance_threshold=float(args.get("buy_threshold", 0.25)),
                     sell_imbalance_threshold=float(args.get("sell_threshold", 0.25)),
                 )
+            else:
+                raise ValueError(f"Unknown strategy '{kind}'; refusing silent fallback")
             cfg = BacktestConfig(
                 run_id=str(args.get("run_id", "run-1")),
                 fill_mode=str(args.get("fill_mode", "F1")),  # type: ignore[arg-type]
@@ -214,6 +314,7 @@ class QuantitativeMcpServer:
             )
             res = BacktestEngine().run(events, strat, cfg, runs_root=self._runs_dir)
             payload: dict[str, Any] = {
+                "engine": "legacy_bq_backtest",
                 "run_id": res.run_id,
                 "metrics": res.metrics,
                 "semantic_digest": res.semantic_digest,

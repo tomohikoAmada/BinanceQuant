@@ -15,7 +15,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from bq_feed.events import Market  # noqa: E402
 from bq_nautilus.instruments import BmdInstrumentSpec  # noqa: E402
-from bq_nautilus.mnt4_sandbox import replay_sealed_hour, run_sandbox_session  # noqa: E402
+from bq_nautilus.mnt4_sandbox import replay_sealed_hour, replay_sealed_run, run_sandbox_session  # noqa: E402
 from bq_nautilus.recorder import load_mcp_export_chunks, read_recorder_events  # noqa: E402
 
 
@@ -33,6 +33,7 @@ def _default_btc_spot_instrument():
         observe_time_utc_ns=1_795_700_000_000_000_000,
         min_quantity=Decimal("0.00001"),
         max_quantity=Decimal("9000.0"),
+        trading_status="TRADING",
     )
     return spec.to_nautilus_instrument()
 
@@ -104,7 +105,12 @@ def main() -> None:
     p_rep = sub.add_parser("replay-hour", help="Replay a sealed .hour-audit.json deterministically")
     p_rep.add_argument("--audit", type=Path, required=True)
     p_rep.add_argument("--work-dir", type=Path, required=True)
-    p_rep.add_argument("--trade-every-n-quotes", type=int, default=200)
+    p_rep.add_argument("--trade-every-n-quotes", type=int, default=None)
+
+    p_run_rep = sub.add_parser("replay-run", help="Replay all .hour-audit.json in a run continuously and via checkpoints")
+    p_run_rep.add_argument("--state-dir", type=Path, required=True)
+    p_run_rep.add_argument("--work-dir", type=Path, required=True)
+    p_run_rep.add_argument("--trade-every-n-quotes", type=int, default=None)
 
     p_chk = sub.add_parser("cross-check-bmdr", help="Cross-check sealed hour events against S-BMDR archive")
     p_chk.add_argument("--audit", type=Path, required=True)
@@ -132,10 +138,26 @@ def main() -> None:
             args.audit,
             spot_instrument=_default_btc_spot_instrument(),
             work_dir=args.work_dir,
-            trade_every_n_quotes=int(args.trade_every_n_quotes),
+            trade_every_n_quotes=args.trade_every_n_quotes,
         )
         print(json.dumps(res, indent=2))
-        if res.get("status") != "PASSED" or not res.get("intents_exact_match"):
+        if (
+            res.get("status") != "PASSED"
+            or not res.get("intents_exact_match")
+            or not res.get("equity_exact_match")
+            or not res.get("position_exact_match")
+        ):
+            raise SystemExit(1)
+    elif args.cmd == "replay-run":
+        audits = sorted(Path(args.state_dir).glob("audit_*.hour-audit.json"))
+        res = replay_sealed_run(
+            audits,
+            spot_instrument=_default_btc_spot_instrument(),
+            work_dir=args.work_dir,
+            trade_every_n_quotes=args.trade_every_n_quotes,
+        )
+        print(json.dumps(res, indent=2))
+        if res.get("status") != "PASSED" or not res.get("continuous_vs_chained_exact_match"):
             raise SystemExit(1)
     else:
         res = cross_check_hour_against_bmdr(args.audit, export_root=args.export_root)
