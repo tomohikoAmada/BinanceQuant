@@ -121,6 +121,17 @@ pub fn seed_synthetic_or_file_ticks(
             )
             .map_err(|e| format!("prepare insert: {e}"))?;
 
+        let mut rollup_cur_bucket: Option<i64> = None;
+        let mut r_low = f64::INFINITY;
+        let mut r_high = f64::NEG_INFINITY;
+        let mut r_bid_sum = 0.0f64;
+        let mut r_ask_sum = 0.0f64;
+        let mut r_mid_sum = 0.0f64;
+        let mut r_vol_sum = 0.0f64;
+        let mut r_health = 1i64;
+        let mut r_cnt = 0i64;
+        let mut rollups: Vec<(i64, f64, f64, f64, f64, f64, f64, i64, i64)> = Vec::with_capacity((count / 100).max(16));
+
         let gap_lo = count / 2;
         let gap_hi = gap_lo + (count / 50).max(5);
         for i in 0..count {
@@ -144,6 +155,54 @@ pub fn seed_synthetic_or_file_ticks(
                 "recorder_cache",
             ])
             .map_err(|e| format!("insert row: {e}"))?;
+
+            let bkt_ts = (ts / 100_000_000) * 100_000_000;
+            if rollup_cur_bucket != Some(bkt_ts) {
+                if let Some(prev_ts) = rollup_cur_bucket {
+                    let n = r_cnt as f64;
+                    rollups.push((prev_ts, r_low, r_high, r_bid_sum / n, r_ask_sum / n, r_mid_sum / n, r_vol_sum, r_health, r_cnt));
+                }
+                rollup_cur_bucket = Some(bkt_ts);
+                r_low = mid;
+                r_high = mid;
+                r_bid_sum = bid;
+                r_ask_sum = ask;
+                r_mid_sum = mid;
+                r_vol_sum = qty;
+                r_health = health;
+                r_cnt = 1;
+            } else {
+                if mid < r_low { r_low = mid; }
+                if mid > r_high { r_high = mid; }
+                r_bid_sum += bid;
+                r_ask_sum += ask;
+                r_mid_sum += mid;
+                r_vol_sum += qty;
+                if health < r_health { r_health = health; }
+                r_cnt += 1;
+            }
+        }
+        if let Some(prev_ts) = rollup_cur_bucket {
+            let n = r_cnt as f64;
+            rollups.push((prev_ts, r_low, r_high, r_bid_sum / n, r_ask_sum / n, r_mid_sum / n, r_vol_sum, r_health, r_cnt));
+        }
+
+        tx.execute(
+            "DELETE FROM replay_rollup WHERE market = ?1 AND symbol = ?2",
+            params![market, symbol],
+        )
+        .map_err(|e| format!("clear rollup: {e}"))?;
+        {
+            let mut rstmt = tx
+                .prepare_cached(
+                    "INSERT INTO replay_rollup (market, symbol, ts_ns, low_px, high_px, avg_bid, avg_ask, avg_mid, sum_vol, min_health, row_count)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                )
+                .map_err(|e| format!("prepare rollup: {e}"))?;
+            for (bts, lo_p, hi_p, ab, aa, am, sv, mh, rc) in rollups {
+                rstmt.execute(params![market, symbol, bts, lo_p, hi_p, ab, aa, am, sv, mh, rc])
+                    .map_err(|e| format!("insert rollup: {e}"))?;
+            }
         }
     }
     tx.commit().map_err(|e| format!("commit: {e}"))?;
@@ -151,20 +210,6 @@ pub fn seed_synthetic_or_file_ticks(
         "CREATE INDEX IF NOT EXISTS idx_replay_mkt_sym_ts ON replay_ticks (market, symbol, ts_ns);",
     )
     .map_err(|e| format!("rebuild idx: {e}"))?;
-    conn.execute(
-        "DELETE FROM replay_rollup WHERE market = ?1 AND symbol = ?2",
-        params![market, symbol],
-    )
-    .map_err(|e| format!("clear rollup: {e}"))?;
-    conn.execute(
-        "INSERT INTO replay_rollup (market, symbol, ts_ns, low_px, high_px, avg_bid, avg_ask, avg_mid, sum_vol, min_health, row_count)
-         SELECT market, symbol, (ts_ns / 100000000) * 100000000, MIN(mid), MAX(mid), AVG(bid), AVG(ask), AVG(mid), SUM(qty), MIN(health), COUNT(*)
-         FROM replay_ticks
-         WHERE market = ?1 AND symbol = ?2
-         GROUP BY (ts_ns / 100000000)",
-        params![market, symbol],
-    )
-    .map_err(|e| format!("build rollup: {e}"))?;
     Ok(t0.elapsed().as_secs_f64() * 1000.0)
 }
 
