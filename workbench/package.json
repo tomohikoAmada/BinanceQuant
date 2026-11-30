@@ -1,0 +1,23 @@
+{
+  "name": "binance-research-workbench",
+  "private": true,
+  "version": "0.4.6",
+  "description": "BinanceResearchWorkbench (M-NT4.6) cross-platform Tauri 2 desktop UI for Recorder MCP and BinanceResearchMCP",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "~2.12.0",
+    "@tauri-apps/plugin-dialog": "^2.6.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}

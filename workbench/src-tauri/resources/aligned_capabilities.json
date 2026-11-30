@@ -1,0 +1,5237 @@
+{
+  "aligned_digest": "fe49c6a447571b63469241bf263bb6dda8c4b66f74b46dd238620d0953b9eb24",
+  "app_name": "BinanceResearchWorkbench",
+  "endpoints_catalog": [
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.aggTrades",
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "fromId",
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "path": "/dapi/v1/aggTrades",
+      "qty_unit": "contracts",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "rest-plus-vision",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 30,
+      "vision_datasets": [
+        "daily/aggTrades",
+        "monthly/aggTrades"
+      ],
+      "vision_status": "implemented",
+      "weight": "20"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.basis",
+      "intervals": [
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "12h",
+        "1d"
+      ],
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "limit",
+        "startTime",
+        "endTime"
+      ],
+      "path": "/futures/data/basis",
+      "qty_unit": "usd_per_coin+rate",
+      "required_params": [
+        "pair",
+        "contractType",
+        "period"
+      ],
+      "retention_boundary": "rest-rolling-30d",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "weight": "0-share"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.constituents",
+      "market": "coinm",
+      "method": "GET",
+      "path": "/dapi/v1/constituents",
+      "qty_unit": "constituent_weights",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-index-price-constituents",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.continuousKlines",
+      "intervals": [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "8h",
+        "12h",
+        "1d",
+        "3d",
+        "1w",
+        "1M"
+      ],
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "path": "/dapi/v1/continuousKlines",
+      "qty_unit": "contracts",
+      "required_params": [
+        "pair",
+        "contractType",
+        "interval"
+      ],
+      "retention_boundary": "rest-continuous",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1-10"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.depth",
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "limit"
+      ],
+      "path": "/dapi/v1/depth",
+      "qty_unit": "contracts",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-snapshot-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "2-20"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.exchangeInfo",
+      "market": "coinm",
+      "method": "GET",
+      "path": "/dapi/v1/exchangeInfo",
+      "qty_unit": "contracts (contractSize USD per contract)",
+      "retention_boundary": "current-coinm-contracts",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 300,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.fundingInfo",
+      "market": "coinm",
+      "method": "GET",
+      "path": "/dapi/v1/fundingInfo",
+      "qty_unit": "rate",
+      "retention_boundary": "current-funding-bounds",
+      "status": "implemented",
+      "time_unit": "hours",
+      "transport": "rest",
+      "ttl_seconds": 300,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.fundingRate",
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "path": "/dapi/v1/fundingRate",
+      "qty_unit": "rate",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "rest-plus-monthly-vision",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "vision_datasets": [
+        "monthly/fundingRate"
+      ],
+      "vision_status": "implemented",
+      "weight": "share"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.globalLongShortAccountRatio",
+      "intervals": [
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "12h",
+        "1d"
+      ],
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "limit",
+        "startTime",
+        "endTime"
+      ],
+      "path": "/futures/data/globalLongShortAccountRatio",
+      "qty_unit": "ratio",
+      "required_params": [
+        "pair",
+        "period"
+      ],
+      "retention_boundary": "rest-rolling-30d",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "weight": "0-share"
+    },
+    {
+      "auth": "api_key_required",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.historicalTrades",
+      "market": "coinm",
+      "method": "GET",
+      "notes": "Direct probe confirmed HTTP 401 when X-MBX-APIKEY is absent.",
+      "optional_params": [
+        "limit",
+        "fromId"
+      ],
+      "path": "/dapi/v1/historicalTrades",
+      "qty_unit": "contracts+baseQty",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "requires BINANCE_API_KEY (MARKET_DATA read-only header)",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "weight": "20"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.indexPriceKlines",
+      "intervals": [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "8h",
+        "12h",
+        "1d",
+        "3d",
+        "1w",
+        "1M"
+      ],
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "path": "/dapi/v1/indexPriceKlines",
+      "qty_unit": "usd_per_coin",
+      "required_params": [
+        "pair",
+        "interval"
+      ],
+      "retention_boundary": "rest-plus-vision",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "vision_datasets": [
+        "daily/indexPriceKlines",
+        "monthly/indexPriceKlines"
+      ],
+      "vision_status": "implemented",
+      "weight": "1-10"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.klines",
+      "intervals": [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "8h",
+        "12h",
+        "1d",
+        "3d",
+        "1w",
+        "1M"
+      ],
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "path": "/dapi/v1/klines",
+      "qty_unit": "contracts+base_asset_equiv",
+      "required_params": [
+        "symbol",
+        "interval"
+      ],
+      "retention_boundary": "rest-plus-vision",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "vision_datasets": [
+        "daily/klines",
+        "monthly/klines"
+      ],
+      "vision_status": "implemented",
+      "weight": "1-10"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.markPriceKlines",
+      "intervals": [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "8h",
+        "12h",
+        "1d",
+        "3d",
+        "1w",
+        "1M"
+      ],
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "path": "/dapi/v1/markPriceKlines",
+      "qty_unit": "usd_per_coin",
+      "required_params": [
+        "symbol",
+        "interval"
+      ],
+      "retention_boundary": "rest-plus-vision",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "vision_datasets": [
+        "daily/markPriceKlines",
+        "monthly/markPriceKlines"
+      ],
+      "vision_status": "implemented",
+      "weight": "1-10"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.openInterest",
+      "market": "coinm",
+      "method": "GET",
+      "path": "/dapi/v1/openInterest",
+      "qty_unit": "contracts",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-snapshot-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.openInterestHist",
+      "intervals": [
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "12h",
+        "1d"
+      ],
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "limit",
+        "startTime",
+        "endTime"
+      ],
+      "path": "/futures/data/openInterestHist",
+      "qty_unit": "contracts+coin_value",
+      "required_params": [
+        "pair",
+        "contractType",
+        "period"
+      ],
+      "retention_boundary": "rest-rolling-30d (uses pair+contractType, not symbol)",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "weight": "0-share"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.ping",
+      "market": "coinm",
+      "method": "GET",
+      "path": "/dapi/v1/ping",
+      "qty_unit": "none",
+      "retention_boundary": "live-only",
+      "status": "implemented",
+      "time_unit": "none",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.premiumIndex",
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "symbol",
+        "pair"
+      ],
+      "path": "/dapi/v1/premiumIndex",
+      "qty_unit": "usd_per_coin/rate",
+      "retention_boundary": "live-mark-and-funding",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "10"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.premiumIndexKlines",
+      "intervals": [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "8h",
+        "12h",
+        "1d",
+        "3d",
+        "1w",
+        "1M"
+      ],
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "path": "/dapi/v1/premiumIndexKlines",
+      "qty_unit": "rate",
+      "required_params": [
+        "symbol",
+        "interval"
+      ],
+      "retention_boundary": "rest-historical",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1-10"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.takerBuySellVol",
+      "intervals": [
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "12h",
+        "1d"
+      ],
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "limit",
+        "startTime",
+        "endTime"
+      ],
+      "path": "/futures/data/takerBuySellVol",
+      "qty_unit": "contracts+coin_value",
+      "required_params": [
+        "pair",
+        "contractType",
+        "period"
+      ],
+      "retention_boundary": "rest-rolling-30d (COIN-M uses /futures/data/takerBuySellVol, unlike USD-M)",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "weight": "0-share"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.ticker.24hr",
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "symbol",
+        "pair"
+      ],
+      "path": "/dapi/v1/ticker/24hr",
+      "qty_unit": "contracts+baseVolume",
+      "retention_boundary": "live-rolling-24h",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1-40"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.ticker.bookTicker",
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "symbol",
+        "pair"
+      ],
+      "path": "/dapi/v1/ticker/bookTicker",
+      "qty_unit": "contracts",
+      "retention_boundary": "live-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "2-5"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.ticker.price",
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "symbol",
+        "pair"
+      ],
+      "path": "/dapi/v1/ticker/price",
+      "qty_unit": "usd_per_coin",
+      "retention_boundary": "live-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1-2"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.time",
+      "market": "coinm",
+      "method": "GET",
+      "path": "/dapi/v1/time",
+      "qty_unit": "none",
+      "retention_boundary": "live-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.topLongShortAccountRatio",
+      "intervals": [
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "12h",
+        "1d"
+      ],
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "limit",
+        "startTime",
+        "endTime"
+      ],
+      "path": "/futures/data/topLongShortAccountRatio",
+      "qty_unit": "ratio",
+      "required_params": [
+        "pair",
+        "period"
+      ],
+      "retention_boundary": "rest-rolling-30d",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "weight": "0-share"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.topLongShortPositionRatio",
+      "intervals": [
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "12h",
+        "1d"
+      ],
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "limit",
+        "startTime",
+        "endTime"
+      ],
+      "path": "/futures/data/topLongShortPositionRatio",
+      "qty_unit": "ratio",
+      "required_params": [
+        "pair",
+        "period"
+      ],
+      "retention_boundary": "rest-rolling-30d",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "weight": "0-share"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://dapi.binance.com",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.trades",
+      "market": "coinm",
+      "method": "GET",
+      "optional_params": [
+        "limit"
+      ],
+      "path": "/dapi/v1/trades",
+      "qty_unit": "contracts+baseQty",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "recent-trades-max-1000",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "5"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://dstream.binance.com/ws",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.ws.aggTrade",
+      "market": "coinm",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@aggTrade",
+      "qty_unit": "contracts",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://dstream.binance.com/ws",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.ws.bookTicker",
+      "market": "coinm",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@bookTicker",
+      "qty_unit": "contracts",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://dstream.binance.com/ws",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.ws.depth",
+      "market": "coinm",
+      "method": "WS",
+      "optional_params": [
+        "updateSpeed",
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@depth@<updateSpeed>",
+      "qty_unit": "contracts",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://dstream.binance.com/ws",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.ws.forceOrder",
+      "market": "coinm",
+      "method": "WS",
+      "optional_params": [
+        "symbol",
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "!forceOrder@arr",
+      "qty_unit": "contracts",
+      "retention_boundary": "ws-only-live-bounded",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://dstream.binance.com/ws",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.ws.kline",
+      "intervals": [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "8h",
+        "12h",
+        "1d",
+        "3d",
+        "1w",
+        "1M"
+      ],
+      "market": "coinm",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@kline_<interval>",
+      "qty_unit": "contracts",
+      "required_params": [
+        "symbol",
+        "interval"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://dstream.binance.com/ws",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.ws.markPrice",
+      "market": "coinm",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@markPrice@1s",
+      "qty_unit": "usd_per_coin+rate",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://dstream.binance.com/ws",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.ws.partialDepth",
+      "market": "coinm",
+      "method": "WS",
+      "optional_params": [
+        "levels",
+        "updateSpeed",
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@depth<levels>@<updateSpeed>",
+      "qty_unit": "contracts",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://dstream.binance.com/ws",
+      "doc_url": "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info",
+      "endpoint_id": "coinm.ws.ticker",
+      "market": "coinm",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@ticker",
+      "qty_unit": "contracts+baseVolume",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://eapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-options/api/rest-api/market-data",
+      "endpoint_id": "options.blockTrades",
+      "market": "options",
+      "method": "GET",
+      "optional_params": [
+        "symbol",
+        "limit"
+      ],
+      "path": "/eapi/v1/blockTrades",
+      "qty_unit": "contracts",
+      "retention_boundary": "recent-block-trades",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "5"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://eapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-options/api/rest-api/market-data",
+      "endpoint_id": "options.depth",
+      "market": "options",
+      "method": "GET",
+      "optional_params": [
+        "limit"
+      ],
+      "path": "/eapi/v1/depth",
+      "qty_unit": "contracts",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-snapshot-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "2-20"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://eapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-options/api/rest-api/market-data",
+      "endpoint_id": "options.exchangeInfo",
+      "market": "options",
+      "method": "GET",
+      "path": "/eapi/v1/exchangeInfo",
+      "qty_unit": "contracts",
+      "retention_boundary": "active-options-contracts",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 300,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://eapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-options/api/rest-api/market-data",
+      "endpoint_id": "options.exerciseHistory",
+      "market": "options",
+      "method": "GET",
+      "optional_params": [
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "path": "/eapi/v1/exerciseHistory",
+      "qty_unit": "strike_price",
+      "required_params": [
+        "underlying"
+      ],
+      "retention_boundary": "recent-settlement-history",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 300,
+      "weight": "3"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://eapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-options/api/rest-api/market-data",
+      "endpoint_id": "options.index",
+      "market": "options",
+      "method": "GET",
+      "path": "/eapi/v1/index",
+      "qty_unit": "quote_per_base",
+      "required_params": [
+        "underlying"
+      ],
+      "retention_boundary": "live-spot-index",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://eapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-options/api/rest-api/market-data",
+      "endpoint_id": "options.klines",
+      "intervals": [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "12h",
+        "1d",
+        "3d",
+        "1w"
+      ],
+      "market": "options",
+      "method": "GET",
+      "optional_params": [
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "path": "/eapi/v1/klines",
+      "qty_unit": "contracts",
+      "required_params": [
+        "symbol",
+        "interval"
+      ],
+      "retention_boundary": "rest-contract-lifetime",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://eapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-options/api/rest-api/market-data",
+      "endpoint_id": "options.mark",
+      "market": "options",
+      "method": "GET",
+      "optional_params": [
+        "symbol"
+      ],
+      "path": "/eapi/v1/mark",
+      "qty_unit": "greeks+iv+markPrice",
+      "retention_boundary": "live-greeks-iv-mark",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "5"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://eapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-options/api/rest-api/market-data",
+      "endpoint_id": "options.openInterest",
+      "market": "options",
+      "method": "GET",
+      "path": "/eapi/v1/openInterest",
+      "qty_unit": "contracts+usd_sum",
+      "required_params": [
+        "underlyingAsset",
+        "expiration"
+      ],
+      "retention_boundary": "live-by-underlying-and-YYMMDD-expiration",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "0"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://eapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-options/api/rest-api/market-data",
+      "endpoint_id": "options.ping",
+      "market": "options",
+      "method": "GET",
+      "path": "/eapi/v1/ping",
+      "qty_unit": "none",
+      "retention_boundary": "live-only",
+      "status": "implemented",
+      "time_unit": "none",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://eapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-options/api/rest-api/market-data",
+      "endpoint_id": "options.ticker",
+      "market": "options",
+      "method": "GET",
+      "optional_params": [
+        "symbol"
+      ],
+      "path": "/eapi/v1/ticker",
+      "qty_unit": "contracts+quote",
+      "retention_boundary": "live-rolling-24h",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "5"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://eapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-options/api/rest-api/market-data",
+      "endpoint_id": "options.time",
+      "market": "options",
+      "method": "GET",
+      "path": "/eapi/v1/time",
+      "qty_unit": "none",
+      "retention_boundary": "live-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://eapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-options/api/rest-api/market-data",
+      "endpoint_id": "options.trades",
+      "market": "options",
+      "method": "GET",
+      "optional_params": [
+        "limit"
+      ],
+      "path": "/eapi/v1/trades",
+      "qty_unit": "contracts",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "recent-trades-max-500",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "5"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://data.binance.vision",
+      "doc_url": "https://github.com/binance/binance-public-data/blob/master/README.md",
+      "endpoint_id": "options.vision.EOHSummary",
+      "market": "options",
+      "method": "GET",
+      "notes": "Probed on 2026-11-10 -> HTTP 404; reported honestly as upstream-unavailable rather than fabricating data.",
+      "path": "/data/option/daily/EOHSummary/{underlying}/{date}/{underlying}-{date}.zip",
+      "qty_unit": "contracts",
+      "required_params": [
+        "underlying",
+        "date"
+      ],
+      "retention_boundary": "upstream-sparse (recent 2026-11 dates observed returning HTTP 404)",
+      "status": "upstream-unavailable",
+      "time_unit": "ms",
+      "transport": "vision",
+      "ttl_seconds": 86400,
+      "vision_datasets": [
+        "daily/EOHSummary"
+      ],
+      "vision_status": "upstream-unavailable",
+      "weight": "static"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://nbstream.binance.com/eoptions/public/ws",
+      "doc_url": "https://developers.binance.com/docs/derivatives/option/websocket-market-streams",
+      "endpoint_id": "options.ws.depth",
+      "market": "options",
+      "method": "WS",
+      "optional_params": [
+        "updateSpeed",
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@depth@<updateSpeed>",
+      "qty_unit": "contracts",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://nbstream.binance.com/eoptions/ws",
+      "doc_url": "https://developers.binance.com/docs/derivatives/option/websocket-market-streams",
+      "endpoint_id": "options.ws.kline",
+      "intervals": [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "12h",
+        "1d",
+        "3d",
+        "1w"
+      ],
+      "market": "options",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@kline_<interval>",
+      "qty_unit": "contracts",
+      "required_params": [
+        "symbol",
+        "interval"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://nbstream.binance.com/eoptions/ws",
+      "doc_url": "https://developers.binance.com/docs/derivatives/option/websocket-market-streams",
+      "endpoint_id": "options.ws.markPrice",
+      "market": "options",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<underlying>@optionMarkPrice",
+      "qty_unit": "greeks+iv+markPrice",
+      "required_params": [
+        "underlying"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://nbstream.binance.com/eoptions/public/ws",
+      "doc_url": "https://developers.binance.com/docs/derivatives/option/websocket-market-streams",
+      "endpoint_id": "options.ws.partialDepth",
+      "market": "options",
+      "method": "WS",
+      "optional_params": [
+        "levels",
+        "updateSpeed",
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@depth<levels>@<updateSpeed>",
+      "qty_unit": "contracts",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://nbstream.binance.com/eoptions/ws",
+      "doc_url": "https://developers.binance.com/docs/derivatives/option/websocket-market-streams",
+      "endpoint_id": "options.ws.ticker",
+      "market": "options",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@ticker",
+      "qty_unit": "contracts+quote",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://nbstream.binance.com/eoptions/ws",
+      "doc_url": "https://developers.binance.com/docs/derivatives/option/websocket-market-streams",
+      "endpoint_id": "options.ws.trade",
+      "market": "options",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@trade",
+      "qty_unit": "contracts",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://api.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/products/spot/rest-api",
+      "endpoint_id": "spot.aggTrades",
+      "market": "spot",
+      "method": "GET",
+      "optional_params": [
+        "fromId",
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "path": "/api/v3/aggTrades",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "rest-plus-vision (Spot Vision >=2025-01-01 timestamps in microseconds)",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 30,
+      "vision_datasets": [
+        "daily/aggTrades",
+        "monthly/aggTrades"
+      ],
+      "vision_status": "implemented",
+      "weight": "4"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://api.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/products/spot/rest-api",
+      "endpoint_id": "spot.avgPrice",
+      "market": "spot",
+      "method": "GET",
+      "path": "/api/v3/avgPrice",
+      "qty_unit": "quote_per_base",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-only",
+      "status": "implemented",
+      "time_unit": "mins",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "2"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://api.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/products/spot/rest-api",
+      "endpoint_id": "spot.depth",
+      "market": "spot",
+      "method": "GET",
+      "optional_params": [
+        "limit"
+      ],
+      "path": "/api/v3/depth",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-orderbook-only (never backfilled as historical book)",
+      "status": "implemented",
+      "time_unit": "live-snapshot",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "5-250 by limit"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://api.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/products/spot/rest-api",
+      "endpoint_id": "spot.exchangeInfo",
+      "market": "spot",
+      "method": "GET",
+      "optional_params": [
+        "symbol",
+        "symbols",
+        "permissions",
+        "showPermissionSets"
+      ],
+      "path": "/api/v3/exchangeInfo",
+      "qty_unit": "base/quote",
+      "retention_boundary": "current-exchange-rules",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 300,
+      "weight": "20"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://api.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/products/spot/rest-api",
+      "endpoint_id": "spot.historicalTrades",
+      "market": "spot",
+      "method": "GET",
+      "optional_params": [
+        "limit",
+        "fromId"
+      ],
+      "path": "/api/v3/historicalTrades",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "older-spot-trades-by-fromId",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "weight": "25"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://api.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/products/spot/rest-api",
+      "endpoint_id": "spot.klines",
+      "intervals": [
+        "1s",
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "8h",
+        "12h",
+        "1d",
+        "3d",
+        "1w",
+        "1M"
+      ],
+      "market": "spot",
+      "method": "GET",
+      "optional_params": [
+        "startTime",
+        "endTime",
+        "timeZone",
+        "limit"
+      ],
+      "path": "/api/v3/klines",
+      "qty_unit": "base/quote",
+      "required_params": [
+        "symbol",
+        "interval"
+      ],
+      "retention_boundary": "rest-plus-vision (Vision monthly uses 1mo vs REST 1M)",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "vision_datasets": [
+        "daily/klines",
+        "monthly/klines"
+      ],
+      "vision_status": "implemented",
+      "weight": "2"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://api.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/products/spot/rest-api",
+      "endpoint_id": "spot.ping",
+      "market": "spot",
+      "method": "GET",
+      "path": "/api/v3/ping",
+      "qty_unit": "none",
+      "retention_boundary": "live-only",
+      "status": "implemented",
+      "time_unit": "none",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://api.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/products/spot/rest-api",
+      "endpoint_id": "spot.ticker",
+      "market": "spot",
+      "method": "GET",
+      "optional_params": [
+        "symbol",
+        "symbols",
+        "windowSize",
+        "type",
+        "symbolStatus"
+      ],
+      "path": "/api/v3/ticker",
+      "qty_unit": "base/quote",
+      "retention_boundary": "live-rolling-window (1m..7d; default 1d)",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "4-200"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://api.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/products/spot/rest-api",
+      "endpoint_id": "spot.ticker.24hr",
+      "market": "spot",
+      "method": "GET",
+      "optional_params": [
+        "symbol",
+        "symbols",
+        "type",
+        "symbolStatus"
+      ],
+      "path": "/api/v3/ticker/24hr",
+      "qty_unit": "base/quote",
+      "retention_boundary": "live-rolling-24h",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "2-80"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://api.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/products/spot/rest-api",
+      "endpoint_id": "spot.ticker.bookTicker",
+      "market": "spot",
+      "method": "GET",
+      "optional_params": [
+        "symbol",
+        "symbols",
+        "symbolStatus"
+      ],
+      "path": "/api/v3/ticker/bookTicker",
+      "qty_unit": "base_asset",
+      "retention_boundary": "live-best-bid-ask",
+      "status": "implemented",
+      "time_unit": "live",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "2-4"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://api.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/products/spot/rest-api",
+      "endpoint_id": "spot.ticker.price",
+      "market": "spot",
+      "method": "GET",
+      "optional_params": [
+        "symbol",
+        "symbols",
+        "symbolStatus"
+      ],
+      "path": "/api/v3/ticker/price",
+      "qty_unit": "quote_per_base",
+      "retention_boundary": "live-only",
+      "status": "implemented",
+      "time_unit": "live",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "2-4"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://api.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/products/spot/rest-api",
+      "endpoint_id": "spot.ticker.tradingDay",
+      "market": "spot",
+      "method": "GET",
+      "optional_params": [
+        "symbol",
+        "symbols",
+        "timeZone",
+        "type",
+        "symbolStatus"
+      ],
+      "path": "/api/v3/ticker/tradingDay",
+      "qty_unit": "base/quote",
+      "retention_boundary": "live-trading-day (requires symbol or symbols)",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "4-200"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://api.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/products/spot/rest-api",
+      "endpoint_id": "spot.time",
+      "market": "spot",
+      "method": "GET",
+      "path": "/api/v3/time",
+      "qty_unit": "none",
+      "retention_boundary": "live-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://api.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/products/spot/rest-api",
+      "endpoint_id": "spot.trades",
+      "market": "spot",
+      "method": "GET",
+      "optional_params": [
+        "limit"
+      ],
+      "path": "/api/v3/trades",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "recent-1000-trades",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "25"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://api.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/products/spot/rest-api",
+      "endpoint_id": "spot.uiKlines",
+      "intervals": [
+        "1s",
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "8h",
+        "12h",
+        "1d",
+        "3d",
+        "1w",
+        "1M"
+      ],
+      "market": "spot",
+      "method": "GET",
+      "optional_params": [
+        "startTime",
+        "endTime",
+        "timeZone",
+        "limit"
+      ],
+      "path": "/api/v3/uiKlines",
+      "qty_unit": "base/quote",
+      "required_params": [
+        "symbol",
+        "interval"
+      ],
+      "retention_boundary": "rest-historical-ui-klines",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "2"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://stream.binance.com:9443/ws",
+      "doc_url": "https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams",
+      "endpoint_id": "spot.ws.aggTrade",
+      "market": "spot",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@aggTrade",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://stream.binance.com:9443/ws",
+      "doc_url": "https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams",
+      "endpoint_id": "spot.ws.bookTicker",
+      "market": "spot",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@bookTicker",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only (no historical WS backfill)",
+      "status": "implemented",
+      "time_unit": "live-event",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://stream.binance.com:9443/ws",
+      "doc_url": "https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams",
+      "endpoint_id": "spot.ws.depth",
+      "market": "spot",
+      "method": "WS",
+      "optional_params": [
+        "updateSpeed",
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@depth@<updateSpeed>",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://stream.binance.com:9443/ws",
+      "doc_url": "https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams",
+      "endpoint_id": "spot.ws.kline",
+      "intervals": [
+        "1s",
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "8h",
+        "12h",
+        "1d",
+        "3d",
+        "1w",
+        "1M"
+      ],
+      "market": "spot",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@kline_<interval>",
+      "qty_unit": "base/quote",
+      "required_params": [
+        "symbol",
+        "interval"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://stream.binance.com:9443/ws",
+      "doc_url": "https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams",
+      "endpoint_id": "spot.ws.miniTicker",
+      "market": "spot",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@miniTicker",
+      "qty_unit": "base/quote",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://stream.binance.com:9443/ws",
+      "doc_url": "https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams",
+      "endpoint_id": "spot.ws.miniTickerArr",
+      "market": "spot",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "!miniTicker@arr",
+      "qty_unit": "base/quote",
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://stream.binance.com:9443/ws",
+      "doc_url": "https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams",
+      "endpoint_id": "spot.ws.partialDepth",
+      "market": "spot",
+      "method": "WS",
+      "optional_params": [
+        "levels",
+        "updateSpeed",
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@depth<levels>@<updateSpeed>",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://stream.binance.com:9443/ws",
+      "doc_url": "https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams",
+      "endpoint_id": "spot.ws.ticker",
+      "market": "spot",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@ticker",
+      "qty_unit": "base/quote",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://stream.binance.com:9443/ws",
+      "doc_url": "https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams",
+      "endpoint_id": "spot.ws.tickerArr",
+      "market": "spot",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "!ticker@arr",
+      "qty_unit": "base/quote",
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://stream.binance.com:9443/ws",
+      "doc_url": "https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams",
+      "endpoint_id": "spot.ws.trade",
+      "market": "spot",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@trade",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.aggTrades",
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "fromId",
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "path": "/fapi/v1/aggTrades",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "rest-plus-vision",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 30,
+      "vision_datasets": [
+        "daily/aggTrades",
+        "monthly/aggTrades"
+      ],
+      "vision_status": "implemented",
+      "weight": "20"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.assetIndex",
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "symbol"
+      ],
+      "path": "/fapi/v1/assetIndex",
+      "qty_unit": "multi_asset_index",
+      "retention_boundary": "live-multi-asset-index",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1-10"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.basis",
+      "intervals": [
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "12h",
+        "1d"
+      ],
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "limit",
+        "startTime",
+        "endTime"
+      ],
+      "path": "/futures/data/basis",
+      "qty_unit": "quote_per_base+rate",
+      "required_params": [
+        "pair",
+        "contractType",
+        "period"
+      ],
+      "retention_boundary": "rest-rolling-30d",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "weight": "0-share"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.constituents",
+      "market": "usdm",
+      "method": "GET",
+      "path": "/fapi/v1/constituents",
+      "qty_unit": "constituent_weights",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-index-price-constituents",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.continuousKlines",
+      "intervals": [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "8h",
+        "12h",
+        "1d",
+        "3d",
+        "1w",
+        "1M"
+      ],
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "path": "/fapi/v1/continuousKlines",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "pair",
+        "contractType",
+        "interval"
+      ],
+      "retention_boundary": "rest-continuous-contract-klines",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1-10"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.deliveryPrice",
+      "market": "usdm",
+      "method": "GET",
+      "path": "/futures/data/delivery-price",
+      "qty_unit": "quote_per_base",
+      "required_params": [
+        "pair"
+      ],
+      "retention_boundary": "quarterly-delivery-settlement-history",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 300,
+      "weight": "0"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.depth",
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "limit"
+      ],
+      "path": "/fapi/v1/depth",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-snapshot-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "2-20"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.exchangeInfo",
+      "market": "usdm",
+      "method": "GET",
+      "path": "/fapi/v1/exchangeInfo",
+      "qty_unit": "base/quote",
+      "retention_boundary": "current-usdm-contracts",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 300,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.fundingInfo",
+      "market": "usdm",
+      "method": "GET",
+      "path": "/fapi/v1/fundingInfo",
+      "qty_unit": "rate",
+      "retention_boundary": "current-funding-bounds",
+      "status": "implemented",
+      "time_unit": "hours",
+      "transport": "rest",
+      "ttl_seconds": 300,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.fundingRate",
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "symbol",
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "path": "/fapi/v1/fundingRate",
+      "qty_unit": "rate",
+      "retention_boundary": "rest-plus-monthly-vision",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "vision_datasets": [
+        "monthly/fundingRate"
+      ],
+      "vision_status": "implemented",
+      "weight": "share-500/5m"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.globalLongShortAccountRatio",
+      "intervals": [
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "12h",
+        "1d"
+      ],
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "limit",
+        "startTime",
+        "endTime"
+      ],
+      "path": "/futures/data/globalLongShortAccountRatio",
+      "qty_unit": "ratio",
+      "required_params": [
+        "symbol",
+        "period"
+      ],
+      "retention_boundary": "rest-rolling-30d",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "vision_datasets": [
+        "daily/metrics"
+      ],
+      "vision_status": "implemented",
+      "weight": "0-share"
+    },
+    {
+      "auth": "api_key_required",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.historicalTrades",
+      "market": "usdm",
+      "method": "GET",
+      "notes": "Direct probe confirmed HTTP 401 when X-MBX-APIKEY is absent; prefer aggTrades/Vision when unauthenticated.",
+      "optional_params": [
+        "limit",
+        "fromId"
+      ],
+      "path": "/fapi/v1/historicalTrades",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "requires BINANCE_API_KEY (MARKET_DATA read-only header, no trading perm)",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "weight": "20"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.indexInfo",
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "symbol"
+      ],
+      "path": "/fapi/v1/indexInfo",
+      "qty_unit": "index_components",
+      "retention_boundary": "current-composite-index-constituents",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.indexPriceKlines",
+      "intervals": [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "8h",
+        "12h",
+        "1d",
+        "3d",
+        "1w",
+        "1M"
+      ],
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "path": "/fapi/v1/indexPriceKlines",
+      "qty_unit": "quote_per_base",
+      "required_params": [
+        "pair",
+        "interval"
+      ],
+      "retention_boundary": "rest-plus-vision",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "vision_datasets": [
+        "daily/indexPriceKlines",
+        "monthly/indexPriceKlines"
+      ],
+      "vision_status": "implemented",
+      "weight": "1-10"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.insuranceBalance",
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "symbol"
+      ],
+      "path": "/fapi/v1/insuranceBalance",
+      "qty_unit": "margin_asset_balance",
+      "retention_boundary": "live-insurance-fund-snapshot",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.klines",
+      "intervals": [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "8h",
+        "12h",
+        "1d",
+        "3d",
+        "1w",
+        "1M"
+      ],
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "path": "/fapi/v1/klines",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol",
+        "interval"
+      ],
+      "retention_boundary": "rest-plus-vision (Vision monthly uses 1mo)",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "vision_datasets": [
+        "daily/klines",
+        "monthly/klines"
+      ],
+      "vision_status": "implemented",
+      "weight": "1-10"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.markPriceKlines",
+      "intervals": [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "8h",
+        "12h",
+        "1d",
+        "3d",
+        "1w",
+        "1M"
+      ],
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "path": "/fapi/v1/markPriceKlines",
+      "qty_unit": "quote_per_base",
+      "required_params": [
+        "symbol",
+        "interval"
+      ],
+      "retention_boundary": "rest-plus-vision",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "vision_datasets": [
+        "daily/markPriceKlines",
+        "monthly/markPriceKlines"
+      ],
+      "vision_status": "implemented",
+      "weight": "1-10"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.openInterest",
+      "market": "usdm",
+      "method": "GET",
+      "path": "/fapi/v1/openInterest",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-snapshot-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.openInterestHist",
+      "intervals": [
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "12h",
+        "1d"
+      ],
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "limit",
+        "startTime",
+        "endTime"
+      ],
+      "path": "/futures/data/openInterestHist",
+      "qty_unit": "base_asset+usdt_value",
+      "required_params": [
+        "symbol",
+        "period"
+      ],
+      "retention_boundary": "rest-rolling-30d (older metrics via daily/metrics on Vision)",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "vision_datasets": [
+        "daily/metrics"
+      ],
+      "vision_status": "implemented",
+      "weight": "0-share"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.ping",
+      "market": "usdm",
+      "method": "GET",
+      "path": "/fapi/v1/ping",
+      "qty_unit": "none",
+      "retention_boundary": "live-only",
+      "status": "implemented",
+      "time_unit": "none",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.premiumIndex",
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "symbol"
+      ],
+      "path": "/fapi/v1/premiumIndex",
+      "qty_unit": "quote_per_base/rate",
+      "retention_boundary": "live-mark-and-funding",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1-10"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.premiumIndexKlines",
+      "intervals": [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "8h",
+        "12h",
+        "1d",
+        "3d",
+        "1w",
+        "1M"
+      ],
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "path": "/fapi/v1/premiumIndexKlines",
+      "qty_unit": "rate",
+      "required_params": [
+        "symbol",
+        "interval"
+      ],
+      "retention_boundary": "rest-historical",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1-10"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.rpiDepth",
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "limit"
+      ],
+      "path": "/fapi/v1/rpiDepth",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-orderbook-including-rpi",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "2-20"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.symbolAdlRisk",
+      "market": "usdm",
+      "method": "GET",
+      "path": "/fapi/v1/symbolAdlRisk",
+      "qty_unit": "risk_rating",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-adl-risk-30m-refresh",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.takerlongshortRatio",
+      "intervals": [
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "12h",
+        "1d"
+      ],
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "limit",
+        "startTime",
+        "endTime"
+      ],
+      "path": "/futures/data/takerlongshortRatio",
+      "qty_unit": "ratio+volume",
+      "required_params": [
+        "symbol",
+        "period"
+      ],
+      "retention_boundary": "rest-rolling-30d",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "weight": "0-share"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.ticker.24hr",
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "symbol"
+      ],
+      "path": "/fapi/v1/ticker/24hr",
+      "qty_unit": "base/quote",
+      "retention_boundary": "live-rolling-24h",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1-40"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.ticker.bookTicker",
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "symbol"
+      ],
+      "path": "/fapi/v1/ticker/bookTicker",
+      "qty_unit": "base_asset",
+      "retention_boundary": "live-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "2-5"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.ticker.price",
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "symbol"
+      ],
+      "path": "/fapi/v1/ticker/price",
+      "qty_unit": "quote_per_base",
+      "retention_boundary": "live-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1-2"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.ticker.price.v2",
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "symbol"
+      ],
+      "path": "/fapi/v2/ticker/price",
+      "qty_unit": "quote_per_base",
+      "retention_boundary": "live-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1-2"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.time",
+      "market": "usdm",
+      "method": "GET",
+      "path": "/fapi/v1/time",
+      "qty_unit": "none",
+      "retention_boundary": "live-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "1"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.topLongShortAccountRatio",
+      "intervals": [
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "12h",
+        "1d"
+      ],
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "limit",
+        "startTime",
+        "endTime"
+      ],
+      "path": "/futures/data/topLongShortAccountRatio",
+      "qty_unit": "ratio",
+      "required_params": [
+        "symbol",
+        "period"
+      ],
+      "retention_boundary": "rest-rolling-30d (older metrics via daily/metrics on Vision)",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "vision_datasets": [
+        "daily/metrics"
+      ],
+      "vision_status": "implemented",
+      "weight": "0-share"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.topLongShortPositionRatio",
+      "intervals": [
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "12h",
+        "1d"
+      ],
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "limit",
+        "startTime",
+        "endTime"
+      ],
+      "path": "/futures/data/topLongShortPositionRatio",
+      "qty_unit": "ratio",
+      "required_params": [
+        "symbol",
+        "period"
+      ],
+      "retention_boundary": "rest-rolling-30d",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 60,
+      "vision_datasets": [
+        "daily/metrics"
+      ],
+      "vision_status": "implemented",
+      "weight": "0-share"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.trades",
+      "market": "usdm",
+      "method": "GET",
+      "optional_params": [
+        "limit"
+      ],
+      "path": "/fapi/v1/trades",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "recent-trades-max-1000",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 0,
+      "weight": "5"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://fapi.binance.com",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.tradingSchedule",
+      "market": "usdm",
+      "method": "GET",
+      "path": "/fapi/v1/tradingSchedule",
+      "qty_unit": "schedule",
+      "retention_boundary": "1w-backward-1w-forward-trading-sessions",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "rest",
+      "ttl_seconds": 300,
+      "weight": "5"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://fstream.binance.com/market/ws",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.ws.aggTrade",
+      "market": "usdm",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@aggTrade",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://fstream.binance.com/public/ws",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.ws.bookTicker",
+      "market": "usdm",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@bookTicker",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://fstream.binance.com/public/ws",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.ws.bookTickerArr",
+      "market": "usdm",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "!bookTicker",
+      "qty_unit": "base_asset",
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://fstream.binance.com/public/ws",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.ws.depth",
+      "market": "usdm",
+      "method": "WS",
+      "optional_params": [
+        "updateSpeed",
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@depth@<updateSpeed>",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://fstream.binance.com/market/ws",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.ws.forceOrder",
+      "market": "usdm",
+      "method": "WS",
+      "optional_params": [
+        "symbol",
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "!forceOrder@arr",
+      "qty_unit": "base_asset",
+      "retention_boundary": "ws-only-live-bounded (Binance deprecated REST forceOrders; historical only in Recorder)",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://fstream.binance.com/market/ws",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.ws.kline",
+      "intervals": [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "8h",
+        "12h",
+        "1d",
+        "3d",
+        "1w",
+        "1M"
+      ],
+      "market": "usdm",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@kline_<interval>",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol",
+        "interval"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://fstream.binance.com/market/ws",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.ws.markPrice",
+      "market": "usdm",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@markPrice@1s",
+      "qty_unit": "quote_per_base+rate",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://fstream.binance.com/market/ws",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.ws.markPriceArr",
+      "market": "usdm",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "!markPrice@arr@1s",
+      "qty_unit": "quote_per_base+rate",
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://fstream.binance.com/public/ws",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.ws.partialDepth",
+      "market": "usdm",
+      "method": "WS",
+      "optional_params": [
+        "levels",
+        "updateSpeed",
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@depth<levels>@<updateSpeed>",
+      "qty_unit": "base_asset",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://fstream.binance.com/market/ws",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.ws.ticker",
+      "market": "usdm",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "<symbol>@ticker",
+      "qty_unit": "base/quote",
+      "required_params": [
+        "symbol"
+      ],
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "wss://fstream.binance.com/market/ws",
+      "doc_url": "https://developers.binance.com/en/docs/derivatives/usds-margined-futures/market-data/rest-api",
+      "endpoint_id": "usdm.ws.tickerArr",
+      "market": "usdm",
+      "method": "WS",
+      "optional_params": [
+        "duration_seconds",
+        "max_events"
+      ],
+      "path": "!ticker@arr",
+      "qty_unit": "base/quote",
+      "retention_boundary": "live-bounded-sample-only",
+      "status": "implemented",
+      "time_unit": "ms",
+      "transport": "ws_bounded",
+      "ttl_seconds": 0,
+      "weight": "connection-bounded"
+    },
+    {
+      "auth": "none",
+      "base_url": "https://data.binance.vision",
+      "doc_url": "https://github.com/binance/binance-public-data/blob/master/README.md",
+      "endpoint_id": "vision.archive",
+      "market": "usdm",
+      "method": "GET",
+      "notes": "Supports Spot (2025+ us timestamps) and Futures UM/CM daily & monthly ZIP + CHECKSUM verification.",
+      "optional_params": [
+        "interval",
+        "date",
+        "month"
+      ],
+      "path": "/data/<market>/<cadence>/<dataset>/<symbol>/...",
+      "qty_unit": "market-dependent",
+      "required_params": [
+        "market",
+        "cadence",
+        "dataset",
+        "symbol"
+      ],
+      "retention_boundary": "official-bulk-zip-with-sha256-checksum (via manage_local_cache vision prefetch or FetchVisionArchive)",
+      "status": "implemented",
+      "time_unit": "ms/us",
+      "transport": "vision",
+      "ttl_seconds": 86400,
+      "vision_datasets": [
+        "daily/aggTrades",
+        "monthly/aggTrades",
+        "daily/trades",
+        "monthly/trades",
+        "daily/klines",
+        "monthly/klines",
+        "daily/markPriceKlines",
+        "monthly/markPriceKlines",
+        "daily/indexPriceKlines",
+        "monthly/indexPriceKlines",
+        "daily/metrics",
+        "monthly/fundingRate"
+      ],
+      "vision_status": "implemented",
+      "weight": "static"
+    }
+  ],
+  "recorder_endpoints_count": 124,
+  "recorder_protocol": "2025-11-25",
+  "recorder_source": "live_stdio_binary",
+  "recorder_tools_count": 7,
+  "research_tools_count": 16,
+  "schema_version": "bq-workbench-aligned-capabilities.v1",
+  "tools": [
+    {
+      "description": "Inspect local BINANCE_MCP_DATA_DIR usage and SHA-256 verification status, estimate Recorder download bytes, or start/list/cancel/resume persistent bounded prefetch jobs.",
+      "execution_modes": [
+        "offline",
+        "online_public"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "inspect (default), estimate, prefetch, jobs, cancel, or resume",
+            "type": "string"
+          },
+          "cadence": {
+            "description": "Binance Vision cadence: daily (default) or monthly",
+            "type": "string"
+          },
+          "dataset": {
+            "description": "Binance Vision dataset name (e.g. klines, aggTrades, trades, bookDepth, metrics, BVOLIndex)",
+            "type": "string"
+          },
+          "description": {
+            "description": "Human label for prefetch job",
+            "type": "string"
+          },
+          "end_utc_ns": {
+            "description": "Window end in UTC nanoseconds",
+            "type": "string"
+          },
+          "include_baseline": {
+            "description": "When true for Recorder estimate/prefetch, include preceding baseline snapshots/diff chain before start_utc_ns",
+            "type": "boolean"
+          },
+          "include_items": {
+            "description": "When true for action='jobs', include full job items array (spilled if > 64 KiB)",
+            "type": "boolean"
+          },
+          "interval": {
+            "description": "Binance Vision kline interval (e.g. 1m, 1h)",
+            "type": "string"
+          },
+          "job_id": {
+            "description": "Prefetch job_id for jobs/cancel/resume",
+            "type": "string"
+          },
+          "market": {
+            "description": "spot, usdm (for recorder); spot, usdm, coinm, or options (for binance_vision)",
+            "type": "string"
+          },
+          "offline": {
+            "description": "Offline zero-network mode",
+            "type": "boolean"
+          },
+          "period": {
+            "description": "Single Binance Vision period YYYY-MM-DD (daily) or YYYY-MM (monthly)",
+            "type": "string"
+          },
+          "revision_id": {
+            "description": "Pinned Recorder revision ID",
+            "type": "string"
+          },
+          "source": {
+            "description": "Cache source for estimate/prefetch: recorder (default) or binance_vision",
+            "type": "string"
+          },
+          "start_utc_ns": {
+            "description": "Window start in UTC nanoseconds",
+            "type": "string"
+          },
+          "streams": {
+            "description": "Recorder stream names, e.g. [\"agg_trade\", \"diff_depth\", \"rest_observations\"]",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "symbol": {
+            "description": "Single symbol convenience alias",
+            "type": "string"
+          },
+          "symbols": {
+            "description": "Symbols list for Recorder filtering or Binance Vision archives",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "verify": {
+            "description": "When action='inspect', verify SHA-256 checksums of cached files",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "markets": [
+        "spot",
+        "usdm",
+        "coinm",
+        "options"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "page": "data_catalog",
+      "server": "recorder",
+      "sub_actions": [
+        "status",
+        "estimate",
+        "prefetch",
+        "jobs",
+        "cancel",
+        "resume"
+      ],
+      "tool": "manage_local_cache",
+      "ui_entrypoint": "DataCatalogPage -> Estimate / Prefetch / Jobs (status, estimate, prefetch, list, cancel, resume)"
+    },
+    {
+      "description": "Query derivatives metrics across USD-M, COIN-M, and Options: mark price & funding rate, open interest, long/short ratios, taker buy/sell volume, basis, and Options mark/open interest.",
+      "execution_modes": [
+        "offline",
+        "online_public"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "contract_type": {
+            "description": "PERPETUAL, CURRENT_QUARTER, NEXT_QUARTER",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "Pagination cursor returned as next_cursor by previous REST call",
+            "type": "string"
+          },
+          "end_utc_ns": {
+            "description": "Window end in UTC nanoseconds",
+            "type": "string"
+          },
+          "expiration": {
+            "description": "For options_open_interest YYMMDD, e.g. 261225",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Max preview rows (default 100, max 1000)",
+            "type": "integer"
+          },
+          "market": {
+            "description": "Derivatives market: usdm, coinm, or options",
+            "type": "string"
+          },
+          "max_download_bytes": {
+            "description": "Safety download cap in bytes",
+            "type": "integer"
+          },
+          "max_fetch_rows": {
+            "description": "Max total REST rows paginated before spill/preview (default 5000, max 50000)",
+            "type": "integer"
+          },
+          "metric": {
+            "description": "all, mark_price_funding, open_interest, open_interest_hist, top_long_short_account, top_long_short_position, global_long_short, taker_buy_sell_vol, contract_specs, basis, funding_history, options_mark, options_open_interest",
+            "type": "string"
+          },
+          "offline": {
+            "description": "Offline zero-network mode",
+            "type": "boolean"
+          },
+          "output_format": {
+            "description": "jsonl or csv",
+            "type": "string"
+          },
+          "pair": {
+            "description": "Pair (e.g. BTCUSD for COIN-M statistics/basis)",
+            "type": "string"
+          },
+          "period": {
+            "description": "Period for statistics: 5m, 15m, 30m, 1h, 2h, 4h, 6h, 12h, 1d (default 5m)",
+            "type": "string"
+          },
+          "revision_id": {
+            "description": "Pinned Recorder export revision ID",
+            "type": "string"
+          },
+          "save_to_file": {
+            "description": "Save full dataset to file",
+            "type": "boolean"
+          },
+          "source": {
+            "description": "auto, recorder, or rest",
+            "type": "string"
+          },
+          "start_utc_ns": {
+            "description": "Window start in UTC nanoseconds",
+            "type": "string"
+          },
+          "symbol": {
+            "description": "Single symbol convenience alias",
+            "type": "string"
+          },
+          "symbols": {
+            "description": "Symbols list",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "underlying_asset": {
+            "description": "For options_open_interest, e.g. BTC",
+            "type": "string"
+          }
+        },
+        "required": [
+          "market"
+        ],
+        "type": "object"
+      },
+      "markets": [
+        "usdm",
+        "coinm",
+        "options"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "page": "market_replay",
+      "server": "recorder",
+      "sub_actions": [
+        "all",
+        "mark_price_funding",
+        "open_interest",
+        "open_interest_hist",
+        "top_long_short_account",
+        "top_long_short_position",
+        "global_long_short",
+        "taker_buy_sell_vol",
+        "contract_specs",
+        "basis",
+        "funding_history",
+        "options_mark",
+        "options_open_interest"
+      ],
+      "tool": "query_derivatives_metrics",
+      "ui_entrypoint": "MarketReplayPage -> Funding / Mark / OI / Ratios / Basis Panel"
+    },
+    {
+      "description": "Query Spot, USD-M, COIN-M, or Options OHLCV klines from Recorder aggTrade archives (Decimal aggregation), Binance Vision daily zip archives (with SHA-256 checksum verification), or live Binance REST.",
+      "execution_modes": [
+        "offline",
+        "online_public"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "contract_type": {
+            "description": "For continuousKlines: PERPETUAL, CURRENT_QUARTER, NEXT_QUARTER",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "Pagination cursor (UTC ns start returned as next_cursor by previous call)",
+            "type": "string"
+          },
+          "end_utc_ns": {
+            "description": "Exclusive window end in UTC nanoseconds (decimal string)",
+            "type": "string"
+          },
+          "interval": {
+            "description": "Candle interval, e.g. 1s, 1m, 5m, 15m, 1h, 4h, 1d (default 1m)",
+            "type": "string"
+          },
+          "kline_type": {
+            "description": "Kline type: standard, continuous, mark, index, or premium (default standard)",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Max preview rows returned in JSON response (default 100, max 1000)",
+            "type": "integer"
+          },
+          "market": {
+            "description": "Market domain: spot, usdm, coinm, or options",
+            "type": "string"
+          },
+          "max_download_bytes": {
+            "description": "Safety cap in bytes for automatic Recorder downloads (default 256 MiB)",
+            "type": "integer"
+          },
+          "max_fetch_rows": {
+            "description": "Max total rows paginated across REST before spill/preview (default 5000, max 50000)",
+            "type": "integer"
+          },
+          "offline": {
+            "description": "If true, never touch the network; reuse verified local caches only",
+            "type": "boolean"
+          },
+          "output_format": {
+            "description": "Spill file format: jsonl, csv, or parquet (default jsonl)",
+            "type": "string"
+          },
+          "revision_id": {
+            "description": "Pinned Recorder export revision ID for reproducible/offline reads",
+            "type": "string"
+          },
+          "save_to_file": {
+            "description": "Force saving full dataset to BINANCE_MCP_DATA_DIR/results",
+            "type": "boolean"
+          },
+          "source": {
+            "description": "Data source preference: auto, recorder, vision, or rest (default auto)",
+            "type": "string"
+          },
+          "start_utc_ns": {
+            "description": "Inclusive window start in UTC nanoseconds (decimal string)",
+            "type": "string"
+          },
+          "symbol": {
+            "description": "Single trading symbol convenience alias",
+            "type": "string"
+          },
+          "symbols": {
+            "description": "List of trading symbols, e.g. [\"BTCUSDT\", \"ETHUSDT\"]",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          }
+        },
+        "required": [
+          "market"
+        ],
+        "type": "object"
+      },
+      "markets": [
+        "spot",
+        "usdm",
+        "coinm",
+        "options"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "page": "market_replay",
+      "server": "recorder",
+      "sub_actions": [
+        "standard",
+        "continuous",
+        "mark",
+        "index",
+        "premium"
+      ],
+      "tool": "query_klines",
+      "ui_entrypoint": "MarketReplayPage -> Candlestick & Interval Track (recorder / vision / rest)"
+    },
+    {
+      "description": "Discover Recorder partitions/streams/historical contracts (including exited listings) plus live exchangeInfo/24h ticker snapshots, or browse the complete 4-market capabilities directory (action='capabilities').",
+      "execution_modes": [
+        "offline",
+        "online_public"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "overview (default) or capabilities",
+            "type": "string"
+          },
+          "include_live_rest": {
+            "description": "Include live REST exchangeInfo / 24hr ticker (default true)",
+            "type": [
+              "null",
+              "boolean"
+            ]
+          },
+          "include_recorder": {
+            "description": "Include Recorder index & contract spec discovery (default true)",
+            "type": [
+              "null",
+              "boolean"
+            ]
+          },
+          "market": {
+            "description": "spot, usdm, coinm, options, or all",
+            "type": "string"
+          },
+          "offline": {
+            "description": "Offline zero-network mode",
+            "type": "boolean"
+          },
+          "revision_id": {
+            "description": "Pinned Recorder export revision ID",
+            "type": "string"
+          },
+          "search": {
+            "description": "Keyword filter when action='capabilities'",
+            "type": "string"
+          },
+          "symbol": {
+            "description": "Single symbol filter",
+            "type": "string"
+          },
+          "symbols": {
+            "description": "Optional symbol filter",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "markets": [
+        "spot",
+        "usdm",
+        "coinm",
+        "options"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "page": "data_catalog",
+      "server": "recorder",
+      "sub_actions": [
+        "overview",
+        "capabilities"
+      ],
+      "tool": "query_market_overview",
+      "ui_entrypoint": "DataCatalogPage -> Overview & 124-Endpoint Capability Search"
+    },
+    {
+      "description": "Reconstruct historical synchronized Spot/USD-M order books from Recorder diff_depth + depth_snapshot (strict Spot U/u vs USD-M pu rules) with top_k_depth_imbalance, or fetch a live REST depth snapshot when no historical window is given.",
+      "execution_modes": [
+        "offline",
+        "online_public"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "depth_levels": {
+            "description": "Top-K bid/ask levels & imbalance depth (default 5, max 50)",
+            "type": "integer"
+          },
+          "end_utc_ns": {
+            "description": "Historical window end UTC nanoseconds",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Max preview snapshots returned (default 100, max 1000)",
+            "type": "integer"
+          },
+          "market": {
+            "description": "Market domain: spot, usdm, coinm, or options",
+            "type": "string"
+          },
+          "max_download_bytes": {
+            "description": "Safety download cap in bytes",
+            "type": "integer"
+          },
+          "mode": {
+            "description": "auto, reconstruct (historical Recorder only), or live_snapshot (REST depth)",
+            "type": "string"
+          },
+          "offline": {
+            "description": "Offline zero-network mode",
+            "type": "boolean"
+          },
+          "output_format": {
+            "description": "Spill file format: jsonl or csv",
+            "type": "string"
+          },
+          "revision_id": {
+            "description": "Pinned Recorder export revision ID",
+            "type": "string"
+          },
+          "sample_step_ms": {
+            "description": "Sampling cadence in milliseconds during Recorder playback (default 1000)",
+            "type": "integer"
+          },
+          "save_to_file": {
+            "description": "Force saving full output to file",
+            "type": "boolean"
+          },
+          "start_utc_ns": {
+            "description": "Historical window start UTC nanoseconds (triggers Recorder reconstruction)",
+            "type": "string"
+          },
+          "symbol": {
+            "description": "Single symbol convenience alias",
+            "type": "string"
+          },
+          "symbols": {
+            "description": "Symbols to query",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          }
+        },
+        "required": [
+          "market"
+        ],
+        "type": "object"
+      },
+      "markets": [
+        "spot",
+        "usdm",
+        "coinm",
+        "options"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "page": "market_replay",
+      "server": "recorder",
+      "sub_actions": [
+        "auto",
+        "reconstruct",
+        "live_snapshot"
+      ],
+      "tool": "query_orderbook",
+      "ui_entrypoint": "MarketReplayPage -> L2 Depth Reconstruction & Top-K Ladder"
+    },
+    {
+      "description": "Invoke any allowlisted Binance public REST GET endpoint or bounded WebSocket sampler by endpoint_id across spot, usdm, coinm, and options.",
+      "execution_modes": [
+        "offline",
+        "online_public"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "endpoint_id": {
+            "description": "Allowlisted capability endpoint_id from query_market_overview(action='capabilities')",
+            "type": "string"
+          },
+          "offline": {
+            "description": "Offline zero-network mode (serves TTL cache when present)",
+            "type": "boolean"
+          },
+          "output_format": {
+            "description": "json or jsonl",
+            "type": "string"
+          },
+          "params": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Query parameters (symbol, interval, period, duration_seconds, max_events, etc.)",
+            "type": "object"
+          },
+          "save_to_file": {
+            "description": "Save response payload to BINANCE_MCP_DATA_DIR/results",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "endpoint_id"
+        ],
+        "type": "object"
+      },
+      "markets": [
+        "spot",
+        "usdm",
+        "coinm",
+        "options"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "page": "market_replay",
+      "server": "recorder",
+      "sub_actions": [
+        "rest_get",
+        "ws_bounded"
+      ],
+      "tool": "query_public_endpoint",
+      "ui_entrypoint": "MarketReplayPage -> Advanced Public Endpoint Form (124-endpoint catalog)"
+    },
+    {
+      "description": "Query aggregate trades and USD-M liquidation (forceOrder) streams from Recorder raw chunks or Binance public REST aggTrades.",
+      "execution_modes": [
+        "offline",
+        "online_public"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Pagination cursor (UTC ns start returned as next_cursor by previous REST call)",
+            "type": "string"
+          },
+          "end_utc_ns": {
+            "description": "Window end in UTC nanoseconds",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Max preview rows (default 100, max 1000)",
+            "type": "integer"
+          },
+          "market": {
+            "description": "Market domain: spot, usdm, coinm, or options",
+            "type": "string"
+          },
+          "max_download_bytes": {
+            "description": "Safety download cap in bytes",
+            "type": "integer"
+          },
+          "max_fetch_rows": {
+            "description": "Max total REST rows paginated before spill/preview (default 5000, max 50000)",
+            "type": "integer"
+          },
+          "offline": {
+            "description": "Offline zero-network mode",
+            "type": "boolean"
+          },
+          "output_format": {
+            "description": "jsonl, csv, or parquet",
+            "type": "string"
+          },
+          "record_kind": {
+            "description": "all, trades, or liquidations (default all)",
+            "type": "string"
+          },
+          "revision_id": {
+            "description": "Pinned Recorder export revision ID",
+            "type": "string"
+          },
+          "save_to_file": {
+            "description": "Save full dataset to file",
+            "type": "boolean"
+          },
+          "source": {
+            "description": "auto, recorder, or rest",
+            "type": "string"
+          },
+          "start_utc_ns": {
+            "description": "Window start in UTC nanoseconds",
+            "type": "string"
+          },
+          "symbol": {
+            "description": "Single symbol convenience alias",
+            "type": "string"
+          },
+          "symbols": {
+            "description": "Symbols list",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          }
+        },
+        "required": [
+          "market"
+        ],
+        "type": "object"
+      },
+      "markets": [
+        "spot",
+        "usdm",
+        "coinm",
+        "options"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "page": "market_replay",
+      "server": "recorder",
+      "sub_actions": [
+        "all",
+        "trades",
+        "liquidations"
+      ],
+      "tool": "query_trades_and_liquidations",
+      "ui_entrypoint": "MarketReplayPage -> Tick Trades & Sampled Liquidations Track"
+    },
+    {
+      "description": "Inspect Go Recorder cache, mcp-export, cold partition, or Vision directory with separate denominators and prefetch hints.",
+      "execution_modes": [
+        "offline",
+        "research_sim"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "end_utc_ns": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "limit": {
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "market": {
+            "enum": [
+              "SPOT",
+              "USD_M_PERPETUAL"
+            ],
+            "type": "string"
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "start_utc_ns": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "streams": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "symbols": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "markets": [
+        "SPOT",
+        "USD_M_PERPETUAL"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "capabilities": {
+            "type": "object"
+          },
+          "chunks_page": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "code": {
+            "type": "string"
+          },
+          "denominators": {
+            "type": "object"
+          },
+          "next_action": {
+            "type": "string"
+          },
+          "next_cursor": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "source_kind": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "page": "data_catalog",
+      "server": "research",
+      "sub_actions": [
+        "inspect"
+      ],
+      "tool": "inspect_datasets",
+      "ui_entrypoint": "DataCatalogPage & ResearchWorkspacePage -> Dataset Directory Inspector"
+    },
+    {
+      "description": "Pin an immutable frozen dataset version (SHA verified, explicit clock_policy, gap/quality intervals, dataset_digest).",
+      "execution_modes": [
+        "offline",
+        "research_sim"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "clock_policy": {
+            "type": "string"
+          },
+          "dependency_policy": {
+            "type": "string"
+          },
+          "end_utc_ns": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "events": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "market": {
+            "enum": [
+              "SPOT",
+              "USD_M_PERPETUAL"
+            ],
+            "type": "string"
+          },
+          "require_complete": {
+            "type": "boolean"
+          },
+          "revision_id": {
+            "type": "string"
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "start_utc_ns": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "streams": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "symbols": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "vision_rows": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "warmup_ns": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "string"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "markets": [
+        "SPOT",
+        "USD_M_PERPETUAL"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "artifact_rel_path": {
+            "type": "string"
+          },
+          "clock_policy": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "dataset_digest": {
+            "type": "string"
+          },
+          "dataset_id": {
+            "type": "string"
+          },
+          "event_count": {
+            "type": "integer"
+          },
+          "next_action": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "page": "research_workspace",
+      "server": "research",
+      "sub_actions": [
+        "freeze_window"
+      ],
+      "tool": "freeze_dataset",
+      "ui_entrypoint": "MarketReplayPage (Window Action) & ResearchWorkspacePage -> Freeze Dataset Version"
+    },
+    {
+      "description": "Register a versioned experiment and trusted candidate strategy specification (rejects untrusted dynamic code).",
+      "execution_modes": [
+        "research_sim"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "baseline": {
+            "type": "string"
+          },
+          "candidate_name": {
+            "type": "string"
+          },
+          "cost_profile": {
+            "type": "string"
+          },
+          "declarative_source": {
+            "type": "string"
+          },
+          "delay_profile": {
+            "type": "string"
+          },
+          "features": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "horizon_steps": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "hypothesis": {
+            "type": "string"
+          },
+          "market": {
+            "enum": [
+              "SPOT",
+              "USD_M_PERPETUAL"
+            ],
+            "type": "string"
+          },
+          "metrics_spec": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "params": {
+            "type": "object"
+          },
+          "parent_experiment_id": {
+            "type": "string"
+          },
+          "required_streams": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "splits": {
+            "type": "object"
+          },
+          "stop_conditions": {
+            "type": "object"
+          },
+          "symbols": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "hypothesis"
+        ],
+        "type": "object"
+      },
+      "markets": [
+        "SPOT",
+        "USD_M_PERPETUAL"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "candidate_digest": {
+            "type": "string"
+          },
+          "candidate_id": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "experiment_id": {
+            "type": "string"
+          },
+          "next_action": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "revision_id": {
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "page": "research_workspace",
+      "server": "research",
+      "sub_actions": [
+        "register"
+      ],
+      "tool": "register_experiment",
+      "ui_entrypoint": "ResearchWorkspacePage -> Experiment & Trusted Candidate Registration Form"
+    },
+    {
+      "description": "List registered experiments in the local workspace.",
+      "execution_modes": [
+        "offline",
+        "research_sim"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "candidate_id": {
+            "type": "string"
+          },
+          "cursor": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "limit": {
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "market": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "markets": [
+        "SPOT",
+        "USD_M_PERPETUAL"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "experiments": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_action": {
+            "type": "string"
+          },
+          "next_cursor": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "total": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "page": "research_workspace",
+      "server": "research",
+      "sub_actions": [
+        "list"
+      ],
+      "tool": "list_experiments",
+      "ui_entrypoint": "ResearchWorkspacePage -> Left Lineage Tree & Candidate List"
+    },
+    {
+      "description": "Read a single experiment spec and candidate lineage by experiment_id.",
+      "execution_modes": [
+        "offline",
+        "research_sim"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "experiment_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "experiment_id"
+        ],
+        "type": "object"
+      },
+      "markets": [
+        "SPOT",
+        "USD_M_PERPETUAL"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "candidate_digest": {
+            "type": "string"
+          },
+          "candidate_id": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "experiment_id": {
+            "type": "string"
+          },
+          "next_action": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "page": "research_workspace",
+      "server": "research",
+      "sub_actions": [
+        "get"
+      ],
+      "tool": "get_experiment",
+      "ui_entrypoint": "ResearchWorkspacePage -> Center Experiment Spec & Lineage Inspector"
+    },
+    {
+      "description": "Set the workspace active experiment selection with optimistic expected_revision check.",
+      "execution_modes": [
+        "offline",
+        "research_sim"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "type": "integer"
+          },
+          "experiment_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "experiment_id"
+        ],
+        "type": "object"
+      },
+      "markets": [
+        "SPOT",
+        "USD_M_PERPETUAL"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "experiment_id": {
+            "type": "string"
+          },
+          "next_action": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "page": "research_workspace",
+      "server": "research",
+      "sub_actions": [
+        "select"
+      ],
+      "tool": "select_experiment",
+      "ui_entrypoint": "ResearchWorkspacePage -> Set Active Experiment (expected_revision check)"
+    },
+    {
+      "description": "Compute strictly as-of causal features from a frozen dataset and persist features.parquet.",
+      "execution_modes": [
+        "research_sim"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "as_of_utc_ns": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "dataset_id": {
+            "type": "string"
+          },
+          "dependency_policy": {
+            "type": "string"
+          },
+          "feature_spec_id": {
+            "type": "string"
+          },
+          "strict_receive_time": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "dataset_id"
+        ],
+        "type": "object"
+      },
+      "markets": [
+        "SPOT",
+        "USD_M_PERPETUAL"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "artifact_rel_path": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "dataset_digest": {
+            "type": "string"
+          },
+          "feature_artifact_id": {
+            "type": "string"
+          },
+          "next_action": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "row_count": {
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "page": "research_workspace",
+      "server": "research",
+      "sub_actions": [
+        "export"
+      ],
+      "tool": "export_features",
+      "ui_entrypoint": "ResearchWorkspacePage -> Causal Feature Export (as-of parquet)"
+    },
+    {
+      "description": "Train a Purged+Embargoed Walk-Forward ModelBundle with explicit built_at_utc and model_available_at_ns.",
+      "execution_modes": [
+        "research_sim"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dataset_id": {
+            "type": "string"
+          },
+          "embargo_ns": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "experiment_id": {
+            "type": "string"
+          },
+          "feature_artifact_id": {
+            "type": "string"
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "n_splits": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "seed": {
+            "type": "integer"
+          },
+          "split_id": {
+            "type": "string"
+          },
+          "train_build_delay_ns": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "experiment_id",
+          "dataset_id"
+        ],
+        "type": "object"
+      },
+      "markets": [
+        "SPOT",
+        "USD_M_PERPETUAL"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "folds_evaluated": {
+            "type": "integer"
+          },
+          "model_available_at_ns": {
+            "type": "string"
+          },
+          "model_digest": {
+            "type": "string"
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "next_action": {
+            "type": "string"
+          },
+          "promotable": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "trained_until_ns": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "page": "research_workspace",
+      "server": "research",
+      "sub_actions": [
+        "train"
+      ],
+      "tool": "train_model",
+      "ui_entrypoint": "ResearchWorkspacePage -> Purged+Embargoed Walk-Forward Training"
+    },
+    {
+      "description": "Run AST audit, stream capability parity, prefix-at-T causality, late-reference, and symbol-swap checks.",
+      "execution_modes": [
+        "research_sim"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "candidate_id": {
+            "type": "string"
+          },
+          "capability_profile": {
+            "type": "string"
+          },
+          "dataset_id": {
+            "type": "string"
+          },
+          "declarative_source": {
+            "type": "string"
+          },
+          "experiment_id": {
+            "type": "string"
+          },
+          "split_index": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dataset_id"
+        ],
+        "type": "object"
+      },
+      "markets": [
+        "SPOT",
+        "USD_M_PERPETUAL"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "candidate_id": {
+            "type": "string"
+          },
+          "checks": {
+            "type": "object"
+          },
+          "code": {
+            "type": "string"
+          },
+          "dataset_id": {
+            "type": "string"
+          },
+          "next_action": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "page": "research_workspace",
+      "server": "research",
+      "sub_actions": [
+        "validate"
+      ],
+      "tool": "validate_strategy",
+      "ui_entrypoint": "ResearchWorkspacePage -> Multi-Gate Causality & Stream Validation Matrix"
+    },
+    {
+      "description": "Execute a Nautilus BacktestEngine run with explicit latency, fee, accounting, and Parquet artifacts.",
+      "execution_modes": [
+        "research_sim"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_holdout": {
+            "type": "boolean"
+          },
+          "as_of_utc_ns": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "candidate_id": {
+            "type": "string"
+          },
+          "clock_profile": {
+            "type": [
+              "object",
+              "string"
+            ]
+          },
+          "cost_profile": {
+            "type": [
+              "object",
+              "string"
+            ]
+          },
+          "dataset_id": {
+            "type": "string"
+          },
+          "engine_lock": {
+            "type": "string"
+          },
+          "experiment_id": {
+            "type": "string"
+          },
+          "fill_profile": {
+            "type": [
+              "object",
+              "string"
+            ]
+          },
+          "holdout_actor": {
+            "type": "string"
+          },
+          "initial_state": {
+            "type": "object"
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "request_key": {
+            "type": "string"
+          },
+          "seed": {
+            "type": "integer"
+          },
+          "sensitivity_sweep": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "dataset_id"
+        ],
+        "type": "object"
+      },
+      "markets": [
+        "SPOT",
+        "USD_M_PERPETUAL"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "engine": {
+            "type": "string"
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "metrics": {
+            "type": "object"
+          },
+          "next_action": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "semantic_run_digest": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "page": "research_workspace",
+      "server": "research",
+      "sub_actions": [
+        "run",
+        "rerun"
+      ],
+      "tool": "run_backtest",
+      "ui_entrypoint": "ResearchWorkspacePage & HistoryComparePage -> Nautilus Backtest Launcher / Rerun"
+    },
+    {
+      "description": "Inspect asynchronous or idempotent research job status, progress, and resulting run_id.",
+      "execution_modes": [
+        "offline",
+        "research_sim"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "job_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id"
+        ],
+        "type": "object"
+      },
+      "markets": [
+        "SPOT",
+        "USD_M_PERPETUAL"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "next_action": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "stage": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "page": "research_workspace",
+      "server": "research",
+      "sub_actions": [
+        "poll"
+      ],
+      "tool": "get_job",
+      "ui_entrypoint": "Global Job Drawer & ResearchWorkspacePage -> Poll Job Progress"
+    },
+    {
+      "description": "Request cancellation of a queued or running research job.",
+      "execution_modes": [
+        "offline",
+        "research_sim"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "job_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id"
+        ],
+        "type": "object"
+      },
+      "markets": [
+        "SPOT",
+        "USD_M_PERPETUAL"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "cancel_requested": {
+            "type": "boolean"
+          },
+          "code": {
+            "type": "string"
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "next_action": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "page": "research_workspace",
+      "server": "research",
+      "sub_actions": [
+        "cancel"
+      ],
+      "tool": "cancel_job",
+      "ui_entrypoint": "Global Job Drawer & ResearchWorkspacePage -> Cancel Active Job"
+    },
+    {
+      "description": "List recorded backtest runs with optional filtering by experiment, candidate, market, symbol, or status.",
+      "execution_modes": [
+        "offline",
+        "research_sim"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "candidate_id": {
+            "type": "string"
+          },
+          "cursor": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "experiment_id": {
+            "type": "string"
+          },
+          "limit": {
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "market": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "symbol": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "markets": [
+        "SPOT",
+        "USD_M_PERPETUAL"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "next_action": {
+            "type": "string"
+          },
+          "next_cursor": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "runs": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "status": {
+            "type": "string"
+          },
+          "total": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "page": "history_compare",
+      "server": "research",
+      "sub_actions": [
+        "list"
+      ],
+      "tool": "list_runs",
+      "ui_entrypoint": "HistoryComparePage -> Filterable Run Registry Table"
+    },
+    {
+      "description": "Fetch full manifest, metrics, and evidence labels for a specific run_id (supports legacy fallback).",
+      "execution_modes": [
+        "offline",
+        "research_sim"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "type": "object"
+      },
+      "markets": [
+        "SPOT",
+        "USD_M_PERPETUAL"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "engine": {
+            "type": "string"
+          },
+          "metrics": {
+            "type": "object"
+          },
+          "next_action": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "semantic_run_digest": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "page": "history_compare",
+      "server": "research",
+      "sub_actions": [
+        "get"
+      ],
+      "tool": "get_run",
+      "ui_entrypoint": "HistoryComparePage -> Run Detail & Drilldown View"
+    },
+    {
+      "description": "Compare two or more backtest runs across manifests, configuration compatibility, and metric deltas.",
+      "execution_modes": [
+        "offline",
+        "research_sim"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "run_ids": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 2,
+            "type": "array"
+          }
+        },
+        "required": [
+          "run_ids"
+        ],
+        "type": "object"
+      },
+      "markets": [
+        "SPOT",
+        "USD_M_PERPETUAL"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "all_strictly_comparable": {
+            "type": "boolean"
+          },
+          "code": {
+            "type": "string"
+          },
+          "comparisons": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "manifest_diffs": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_action": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "page": "history_compare",
+      "server": "research",
+      "sub_actions": [
+        "compare"
+      ],
+      "tool": "compare_runs",
+      "ui_entrypoint": "HistoryComparePage -> 4-Level Run Diff (input/decision/fill/cash)"
+    },
+    {
+      "description": "Read paginated JSON or Parquet artifacts within the registered workspace under strict byte caps.",
+      "execution_modes": [
+        "offline",
+        "research_sim"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact_id": {
+            "type": "string"
+          },
+          "cursor": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "limit": {
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_bytes": {
+            "maximum": 60000,
+            "minimum": 1024,
+            "type": "integer"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "markets": [
+        "SPOT",
+        "USD_M_PERPETUAL"
+      ],
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "format": {
+            "type": "string"
+          },
+          "next_action": {
+            "type": "string"
+          },
+          "next_cursor": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "rows": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "page": "history_compare",
+      "server": "research",
+      "sub_actions": [
+        "read_page"
+      ],
+      "tool": "read_artifact",
+      "ui_entrypoint": "HistoryComparePage & DataCatalogPage -> Paginated Artifact & Audit Row Viewer"
+    }
+  ],
+  "total_tools_aligned": 23
+}

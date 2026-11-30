@@ -49,7 +49,7 @@ jobs:
           uv pip install --python .venv-nautilus-bmd2/bin/python --no-deps -e /tmp/contracts -e .
           .venv-nautilus-bmd2/bin/python -c 'from importlib.metadata import version; v = version("nautilus_trader"); assert v == "2.0.0rc9+bmd2", v'
       - name: Run Nautilus pytest (candidate bmd2, zero fork skips)
-        run: .venv-nautilus-bmd2/bin/python -m pytest -v tests/test_mnt1_nautilus.py tests/test_mnt2_nautilus.py tests/test_mnt2_5_nautilus.py tests/test_mnt2_6_nautilus.py tests/test_mnt3_usdm.py tests/test_mnt4_nautilus.py tests/test_mnt4r_core.py tests/test_mnt4r_nautilus.py tests/test_mnt4_5_core.py tests/test_mnt4_5_nautilus.py
+        run: .venv-nautilus-bmd2/bin/python -m pytest -v tests/test_mnt1_nautilus.py tests/test_mnt2_nautilus.py tests/test_mnt2_5_nautilus.py tests/test_mnt2_6_nautilus.py tests/test_mnt3_usdm.py tests/test_mnt4_nautilus.py tests/test_mnt4r_core.py tests/test_mnt4r_nautilus.py tests/test_mnt4_5_core.py tests/test_mnt4_5_nautilus.py tests/test_mnt4_6_workbench.py
 
   nautilus-rc9-compat:
     name: Nautilus rollback baseline rc9 compatibility (Ubuntu 3.13 uv locked)
@@ -69,4 +69,4 @@ jobs:
       - name: Run Nautilus pytest (upstream rc9 compat)
         env:
           BQ_ALLOW_UPSTREAM_RC9: "1"
-        run: .venv-nautilus/bin/python -m pytest -v tests/test_mnt1_nautilus.py tests/test_mnt2_nautilus.py tests/test_mnt2_5_nautilus.py tests/test_mnt2_6_nautilus.py tests/test_mnt3_usdm.py tests/test_mnt4_nautilus.py tests/test_mnt4r_core.py tests/test_mnt4r_nautilus.py tests/test_mnt4_5_core.py tests/test_mnt4_5_nautilus.py
+        run: .venv-nautilus/bin/python -m pytest -v tests/test_mnt1_nautilus.py tests/test_mnt2_nautilus.py tests/test_mnt2_5_nautilus.py tests/test_mnt2_6_nautilus.py tests/test_mnt3_usdm.py tests/test_mnt4_nautilus.py tests/test_mnt4r_core.py tests/test_mnt4r_nautilus.py tests/test_mnt4_5_core.py tests/test_mnt4_5_nautilus.py tests/test_mnt4_6_workbench.py

@@ -15,3 +15,7 @@ BinanceGatewayClientBenchmark/target/
 *.egg-info/
 *.so
 *.dylib
+workbench/node_modules/
+workbench/dist/
+workbench/src-tauri/target/
+workbench/src-tauri/gen/

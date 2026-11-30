@@ -1,0 +1,55 @@
+name: Workbench Cross-Platform (macOS + Windows)
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  workbench-build-and-test:
+    name: Workbench (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            tauri_bundles: app
+          - os: windows-latest
+            tauri_bundles: nsis
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Checkout Contracts Python baseline & verify capability alignment
+        run: |
+          git clone --depth 1 https://github.com/tomohikoAmada/BinanceMarketDataContracts.git ../_ci_contracts
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" ../_ci_contracts
+          python scripts/bq_export_capabilities.py --verify-only
+          pytest -v tests/test_mnt4_6_workbench.py
+        shell: bash
+
+      - name: Build TypeScript frontend & verify typecheck
+        working-directory: workbench
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Rust unit, Go-cache parity & 1M tick performance benchmark tests
+        working-directory: workbench/src-tauri
+        run: cargo test --release -- --nocapture
+
+      - name: Package Tauri desktop application bundle (${{ matrix.tauri_bundles }})
+        working-directory: workbench
+        run: npx tauri build --bundles ${{ matrix.tauri_bundles }}

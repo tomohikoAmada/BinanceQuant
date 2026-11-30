@@ -1,0 +1,22 @@
+[package]
+name = "binance-research-workbench"
+version = "0.4.6"
+description = "Cross-platform Tauri 2 desktop workbench for Binance Market Data & Research MCPs (M-NT4.6)"
+authors = ["BinanceQuant Team"]
+edition = "2021"
+
+[lib]
+name = "binance_research_workbench_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+hex = "0.4"
