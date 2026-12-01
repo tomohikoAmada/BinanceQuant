@@ -96,4 +96,82 @@ def test_workbench_m_nt4_6_no_synthetic_production_code_and_aligned_actions() ->
     assert "browser_preview_stub" not in api_ts
     assert "Math.sin(" not in api_ts
     assert (repo_root / "workbench" / "src-tauri" / "src" / "bin" / "workbench_bench.rs").is_file()
+    assert (repo_root / "workbench" / "THIRD_PARTY_NOTICES.md").is_file()
+    pkg = json.loads((repo_root / "workbench" / "package.json").read_text(encoding="utf-8"))
+    assert pkg["dependencies"]["lightweight-charts"] == "5.3.0"
+
+
+def test_research_job_cancel_state_machine_and_background_execution(tmp_path: Path) -> None:
+    import time
+    from bq_research.store import ResearchWorkspaceStore
+
+    ws = tmp_path / "cancel_state_ws"
+    store = ResearchWorkspaceStore(ws)
+
+    # 1. Queued job cancels immediately.
+    queued, _ = store.create_or_reuse_job(tool_name="run_backtest", request_payload={"note": "queued"})
+    res_q = store.cancel_job(queued["job_id"])
+    assert res_q["status"] == "canceled"
+    assert bool(res_q["cancel_requested"]) is True
+    # Terminal state is immutable: trying to mark succeeded keeps it canceled.
+    after_mut = store.update_job(queued["job_id"], status="succeeded", result_run_id="sneak-run")
+    assert after_mut["status"] == "canceled"
+
+    # 2. Running job transitions to cancel_requested first, not immediate canceled.
+    running, _ = store.create_or_reuse_job(tool_name="run_backtest", request_payload={"note": "running"})
+    store.update_job(running["job_id"], status="running")
+    res_r = store.cancel_job(running["job_id"])
+    assert res_r["status"] == "cancel_requested"
+    assert bool(res_r["cancel_requested"]) is True
+    assert store.is_cancel_requested(running["job_id"]) is True
+    # Attempting to commit succeeded while cancel_requested forces canceled.
+    final_r = store.update_job(running["job_id"], status="succeeded", result_run_id="should-not-commit")
+    assert final_r["status"] == "canceled"
+    store.close()
+
+    # 3. Background backtest spawns worker and completes cleanly.
+    events = [
+        event_to_dict(
+            BookTickerEvent(
+                venue="BINANCE",
+                market=Market.SPOT,
+                symbol="BTCUSDT",
+                stream=Stream.BOOK_TICKER,
+                update_id=200 + i,
+                best_bid_price=Decimal("95000") + Decimal(i),
+                best_bid_quantity=Decimal("2.5") if i % 2 == 0 else Decimal("0.3"),
+                best_ask_price=Decimal("95001") + Decimal(i),
+                best_ask_quantity=Decimal("0.3") if i % 2 == 0 else Decimal("2.5"),
+                receive_time_utc_ns=1_795_800_000_000_000_000 + i * 250_000_000,
+            )
+        )
+        for i in range(12)
+    ]
+    with BinanceResearchMCP(ws) as mcp:
+        ds = mcp.call_tool("freeze_dataset", {"events": events, "market": "SPOT", "symbols": ["BTCUSDT"]})
+        bg = mcp.call_tool(
+            "run_backtest",
+            {"dataset_id": ds["dataset_id"], "background": True},
+        )
+        assert bg["status"] == "QUEUED"
+        assert bg["job_id"]
+        deadline = time.monotonic() + 20.0
+        final_job = None
+        while time.monotonic() < deadline:
+            res = mcp.call_tool("get_job", {"job_id": bg["job_id"]})
+            final_job = res.get("job", res)
+            if final_job.get("status") in ("succeeded", "failed", "canceled"):
+                break
+            time.sleep(0.1)
+        assert final_job is not None
+        import importlib.util
+
+        if importlib.util.find_spec("nautilus_trader") is not None:
+            assert final_job["status"] == "succeeded", final_job
+            assert final_job["result_run_id"]
+        else:
+            # Pure-Python CI without nautilus_trader: background worker MUST terminate cleanly as failed (never stuck running).
+            assert final_job["status"] == "failed", final_job
+            assert final_job["error_code"]
+
 

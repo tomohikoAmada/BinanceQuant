@@ -1,5 +1,5 @@
 {
-  "aligned_digest": "4aa5f86f53321b1cce292da7c11ca80c0a2bbb38e76d8c2757985469833f834e",
+  "aligned_digest": "d7bdf148163af6de4d8f91bb6ac9829cf0df239df06b3603cbcf6dc62fe26356",
   "app_name": "BinanceResearchWorkbench",
   "endpoints_catalog": [
     {
@@ -4777,6 +4777,9 @@
               "integer",
               "string"
             ]
+          },
+          "background": {
+            "type": "boolean"
           },
           "candidate_id": {
             "type": "string"

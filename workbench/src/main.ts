@@ -1,158 +1,71 @@
 import "./styles.css";
+
 import {
+  cancelBackgroundTask,
   diagnoseToolchain,
   getAlignedCapabilities,
+  getBackgroundTasks,
   getInitialConfig,
   importLocalBrowserFiles,
-  importRealFilesToIndex,
   inspectDataRoot,
   inspectIndexInventory,
   inspectResearchWorkspace,
   isTauriRuntime,
   listBenchmarkSuites,
   mcpCallTool,
+  mcpDisconnect,
   pickFilesDialog,
   pickFolderDialog,
   queryChartWindow,
+  queryL2AsOf,
   queryL2Frames,
+  queryLiquidations,
   queryRecentTrades,
+  queryTradeAnalytics,
   queryTradeKlines,
   runIsolatedBenchmark,
+  startBrowserImportTask,
+  startImportTask,
 } from "./api";
-import { renderReplayCanvas } from "./canvas_chart";
-import { ZH, zhLayer, zhStatus } from "./i18n";
-import type {
-  AlignedCapabilityManifest,
-  BenchmarkReport,
-  ChartWindowResponse,
-  ClockMode,
-  DataRootInspection,
-  IndexInventory,
-  L2FrameRecord,
-  L2FramesResponse,
-  PageId,
-  RecentTradeRecord,
-  ReplayTrackMode,
-  ResearchWorkspaceInspection,
-  SuiteCatalogEntry,
-  TimezoneMode,
-  ToolchainDiagnostics,
-  TradeKlinesResponse,
-  WorkbenchConfig,
+import { ZH, zhStatus } from "./i18n";
+import {
+  WorkbenchChartController,
+  renderBigTradesScatter,
+  type MainChartHoverInfo,
+} from "./lwc_chart";
+import { getThemeState, initThemeManager, onThemeChange, setThemePreference } from "./theme";
+import {
+  formatBytes,
+  formatNsShortTime,
+  formatNsTimestamp,
+  formatUsdt,
+  toRecorderMarket,
+  toResearchMarket,
+  type AlignedCapabilityManifest,
+  type BackgroundTaskSnapshot,
+  type BenchmarkReport,
+  type ChartWindowResponse,
+  type ClockMode,
+  type DataRootInspection,
+  type DownloadPlanPreview,
+  type IndexInventory,
+  type L2AsOfResponse,
+  type L2FramesResponse,
+  type LiquidationsResponse,
+  type PageId,
+  type RecentTradeRecord,
+  type ReplayTrackMode,
+  type ResearchWorkspaceInspection,
+  type ResolvedTheme,
+  type SuiteCatalogEntry,
+  type ThemePreference,
+  type TimezoneMode,
+  type ToolchainDiagnostics,
+  type TradeAnalyticsResponse,
+  type TradeKlinesResponse,
+  type ViewMode,
+  type WorkbenchConfig,
 } from "./types";
-import { formatBytes, formatNsShortTime, formatNsTimestamp } from "./types";
-
-interface DepthSelectionDetail {
-  side: "ask" | "bid";
-  level: number;
-  price: number;
-  qty: number;
-  cumQty: number;
-  notional: number;
-}
-
-interface AppState {
-  cfg: WorkbenchConfig | null;
-  caps: AlignedCapabilityManifest | null;
-  page: PageId;
-  sessionVersion: number;
-  dataRoot: string;
-  workspaceRoot: string;
-  market: string;
-  symbol: string;
-  compareSymbol: string;
-  trackMode: ReplayTrackMode;
-  clockMode: ClockMode;
-  timezone: TimezoneMode;
-  offline: boolean;
-  dataInsp: DataRootInspection | null;
-  wsInsp: ResearchWorkspaceInspection | null;
-  inventory: IndexInventory | null;
-  // Replay data (full timeline for current window + prefix cursor T)
-  quoteData: ChartWindowResponse | null;
-  compareData: ChartWindowResponse | null;
-  klineData: TradeKlinesResponse | null;
-  l2Data: L2FramesResponse | null;
-  recentTrades: RecentTradeRecord[];
-  hoverXRatio: number | null;
-  // Playback transport state
-  timelineStepsNs: string[];
-  cursorIndex: number;
-  isPlaying: boolean;
-  speedMultiplier: number;
-  playTimer: number | null;
-  selectedDepthRow: DepthSelectionDetail | null;
-  freezeConfirmOpen: boolean;
-  // Research & History state
-  selectedRunId: string | null;
-  compareRunIds: [string, string];
-  compareOutput: Record<string, unknown> | null;
-  artifactPage: Record<string, unknown> | null;
-  lastMcpResult: Record<string, unknown> | null;
-  // Separate status channels (scan banner NEVER overwrites action errors/feedback!)
-  scanStatus: string;
-  actionFeedback: { level: "ok" | "warn" | "err"; message: string } | null;
-  // Modals (Capabilities, Isolated Benchmark Tool, Toolchain Diagnostics)
-  showCapModal: boolean;
-  showBenchModal: boolean;
-  showDiagModal: boolean;
-  capFilter: string;
-  benchSuites: SuiteCatalogEntry[];
-  benchReport: BenchmarkReport | null;
-  benchRunning: boolean;
-  diagReport: ToolchainDiagnostics | null;
-  selectedEndpointId: string;
-  endpointParamsJson: string;
-}
-
-const state: AppState = {
-  cfg: null,
-  caps: null,
-  page: "data_catalog",
-  sessionVersion: 1,
-  dataRoot: "",
-  workspaceRoot: "",
-  market: "USD_M",
-  symbol: "BTCUSDT",
-  compareSymbol: "",
-  trackMode: "l2_orderbook",
-  clockMode: "strategy_visible",
-  timezone: "UTC",
-  offline: true,
-  dataInsp: null,
-  wsInsp: null,
-  inventory: null,
-  quoteData: null,
-  compareData: null,
-  klineData: null,
-  l2Data: null,
-  recentTrades: [],
-  hoverXRatio: null,
-  timelineStepsNs: [],
-  cursorIndex: 0,
-  isPlaying: false,
-  speedMultiplier: 1,
-  playTimer: null,
-  selectedDepthRow: null,
-  freezeConfirmOpen: false,
-  selectedRunId: null,
-  compareRunIds: ["", ""],
-  compareOutput: null,
-  artifactPage: null,
-  lastMcpResult: null,
-  scanStatus: "就绪",
-  actionFeedback: null,
-  showCapModal: false,
-  showBenchModal: false,
-  showDiagModal: false,
-  capFilter: "",
-  benchSuites: [],
-  benchReport: null,
-  benchRunning: false,
-  diagReport: null,
-  selectedEndpointId: "spot.exchange_info",
-  endpointParamsJson: '{"symbol":"BTCUSDT"}',
-};
 
 function esc(v: unknown): string {
   return String(v ?? "")
@@ -162,121 +75,268 @@ function esc(v: unknown): string {
     .replace(/"/g, "&quot;");
 }
 
-function statusBadge(st: string): string {
-  const u = st.toUpperCase();
-  const label = zhStatus(st);
-  if (["OK", "PASSED", "FROZEN", "VERIFIED_READY", "SELECTED", "LIVE"].includes(u)) {
-    return `<span class="badge badge-ok">● ${esc(label)}</span>`;
-  }
-  if (["BLOCKED", "FAILED", "CONFLICT", "GAP", "CORRUPTED", "LEGACY_REBUILD_REQUIRED"].includes(u)) {
-    return `<span class="badge badge-bad">▲ ${esc(label)}</span>`;
-  }
-  if (u.includes("INSUFFICIENT") || ["DEGRADED", "PROXY", "ASSUMED", "NOT_EVALUATED", "NOT_TESTED", "MISSING"].includes(u)) {
-    return `<span class="badge badge-warn">◆ ${esc(label)}</span>`;
-  }
-  return `<span class="badge badge-info">○ ${esc(label)}</span>`;
+function isoToNs(isoLocal: string): string | null {
+  if (!isoLocal || !isoLocal.trim()) return null;
+  const s = isoLocal.trim().endsWith("Z") ? isoLocal.trim() : `${isoLocal.trim()}:00Z`;
+  const ms = Date.parse(s);
+  if (Number.isNaN(ms)) return null;
+  return (BigInt(ms) * 1_000_000n).toString();
 }
 
-function setActionFeedback(level: "ok" | "warn" | "err", message: string): void {
+function nsToInputUtc(nsStr: string | null | undefined, fallback: string): string {
+  if (!nsStr || nsStr === "0") return fallback;
+  try {
+    const ms = Number(BigInt(nsStr) / 1_000_000n);
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return fallback;
+    return d.toISOString().slice(0, 16);
+  } catch {
+    return fallback;
+  }
+}
+
+interface AppState {
+  cfg: WorkbenchConfig | null;
+  diag: ToolchainDiagnostics | null;
+  caps: AlignedCapabilityManifest | null;
+  page: PageId;
+  dataRoot: string;
+  workspaceRoot: string;
+  offline: boolean;
+  clockMode: ClockMode;
+  viewMode: ViewMode;
+  timezone: TimezoneMode;
+  trackMode: ReplayTrackMode;
+  market: string;
+  symbol: string;
+  compareSymbol: string;
+  showVwap: boolean;
+  largeThresholdUsdt: number;
+  liqSymbolFilter: string;
+  themePref: ThemePreference;
+  themeResolved: ResolvedTheme;
+
+  dataInsp: DataRootInspection | null;
+  wsInsp: ResearchWorkspaceInspection | null;
+  inventory: IndexInventory | null;
+  scanStatus: string;
+
+  // Replay & Overview synchronized cursor state
+  sessionVersion: number;
+  cursorRequestSeq: number;
+  fullTimelineStepsNs: string[];
+  cursorIndex: number;
+  isPlaying: boolean;
+  playbackMode: "market_time" | "event_step";
+  speedMultiplier: number;
+  playTimer: number | null;
+  pausedByModal: boolean;
+
+  quoteData: ChartWindowResponse | null;
+  compareData: ChartWindowResponse | null;
+  klineData: TradeKlinesResponse | null;
+  analyticsData: TradeAnalyticsResponse | null;
+  liqData: LiquidationsResponse | null;
+  l2Data: L2FramesResponse | null;
+  l2AsOf: L2AsOfResponse | null;
+  recentTrades: RecentTradeRecord[];
+  hoverInfo: MainChartHoverInfo | null;
+  selectedDepthRow: { side: "ask" | "bid"; level: number; price: number; qty: number; cumQty: number; notional: number } | null;
+
+  // Background tasks & modal download state
+  tasks: BackgroundTaskSnapshot[];
+  remoteRecorderJobs: Array<Record<string, unknown>>;
+  taskPollTimer: number | null;
+  downloadModalOpen: boolean;
+  tasksModalOpen: boolean;
+  downloadMode: "manual" | "smart_backfill";
+  dlMarket: "spot" | "usdm";
+  dlSymbol: string;
+  dlStreams: Set<string>;
+  dlStartUtc: string;
+  dlEndUtc: string;
+  dlPreview: DownloadPlanPreview | null;
+  lastFocusTriggerId: string | null;
+
+  // Research & Benchmark state
+  freezeConfirmOpen: boolean;
+  selectedEndpointId: string;
+  endpointParamsJson: string;
+  selectedRunId: string | null;
+  artifactKind: string;
+  artifactPage: Record<string, unknown> | null;
+  compareRunIds: [string, string];
+  compareResult: Record<string, unknown> | null;
+  benchSuites: SuiteCatalogEntry[];
+  benchSelectedSuite: string;
+  benchReadonlyInput: string;
+  benchRunning: boolean;
+  benchReport: BenchmarkReport | null;
+
+  lastMcpResult: Record<string, unknown> | null;
+  actionFeedback: { level: "ok" | "warn" | "err"; message: string } | null;
+}
+
+const initTheme = initThemeManager();
+
+const state: AppState = {
+  cfg: null,
+  diag: null,
+  caps: null,
+  page: "market_overview",
+  dataRoot: "",
+  workspaceRoot: "",
+  offline: true,
+  clockMode: "strategy_visible",
+  viewMode: "historical_full_window",
+  timezone: "UTC",
+  trackMode: "trade_klines",
+  market: "USD_M",
+  symbol: "BTCUSDT",
+  compareSymbol: "",
+  showVwap: true,
+  largeThresholdUsdt: 100_000,
+  liqSymbolFilter: "CURRENT",
+  themePref: initTheme.pref,
+  themeResolved: initTheme.resolved,
+
+  dataInsp: null,
+  wsInsp: null,
+  inventory: null,
+  scanStatus: "就绪：可打开本地真实数据目录、导入 JSONL/CSV，或点击右上角“下载数据”。",
+
+  sessionVersion: 0,
+  cursorRequestSeq: 0,
+  fullTimelineStepsNs: [],
+  cursorIndex: 0,
+  isPlaying: false,
+  playbackMode: "event_step",
+  speedMultiplier: 1,
+  playTimer: null,
+  pausedByModal: false,
+
+  quoteData: null,
+  compareData: null,
+  klineData: null,
+  analyticsData: null,
+  liqData: null,
+  l2Data: null,
+  l2AsOf: null,
+  recentTrades: [],
+  hoverInfo: null,
+  selectedDepthRow: null,
+
+  tasks: [],
+  remoteRecorderJobs: [],
+  taskPollTimer: null,
+  downloadModalOpen: false,
+  tasksModalOpen: false,
+  downloadMode: "manual",
+  dlMarket: "usdm",
+  dlSymbol: "BTCUSDT",
+  dlStreams: new Set(["agg_trade", "book_ticker"]),
+  dlStartUtc: "2026-11-15T14:24",
+  dlEndUtc: "2026-11-15T15:24",
+  dlPreview: null,
+  lastFocusTriggerId: null,
+
+  freezeConfirmOpen: false,
+  selectedEndpointId: "",
+  endpointParamsJson: "{}",
+  selectedRunId: null,
+  artifactKind: "fills",
+  artifactPage: null,
+  compareRunIds: ["", ""],
+  compareResult: null,
+  benchSuites: [],
+  benchSelectedSuite: "synthetic_1m_quote_rollup",
+  benchReadonlyInput: "",
+  benchRunning: false,
+  benchReport: null,
+
+  lastMcpResult: null,
+  actionFeedback: null,
+};
+
+const chartCtrl = new WorkbenchChartController();
+
+function setFeedback(level: "ok" | "warn" | "err", message: string): void {
   state.actionFeedback = { level, message };
 }
 
 function stopPlayback(): void {
   if (state.playTimer !== null) {
-    window.clearInterval(state.playTimer);
+    window.clearTimeout(state.playTimer);
     state.playTimer = null;
   }
   state.isPlaying = false;
 }
 
-function bumpSessionAndClearStale(): number {
+function activeCutoffNs(): string | null {
+  if (state.viewMode !== "causal_replay") return null;
+  if (!state.fullTimelineStepsNs.length) return null;
+  const idx = Math.max(0, Math.min(state.cursorIndex, state.fullTimelineStepsNs.length - 1));
+  return state.fullTimelineStepsNs[idx] ?? null;
+}
+
+function bumpSession(): number {
   stopPlayback();
   state.sessionVersion += 1;
+  state.cursorRequestSeq += 1;
   state.quoteData = null;
   state.compareData = null;
   state.klineData = null;
+  state.analyticsData = null;
+  state.liqData = null;
   state.l2Data = null;
+  state.l2AsOf = null;
   state.recentTrades = [];
-  state.timelineStepsNs = [];
+  state.fullTimelineStepsNs = [];
   state.cursorIndex = 0;
-  state.hoverXRatio = null;
+  state.hoverInfo = null;
   state.selectedDepthRow = null;
   return state.sessionVersion;
 }
 
-function currentCutoffNs(): string | null {
-  if (!state.timelineStepsNs.length) return null;
-  const idx = Math.max(0, Math.min(state.cursorIndex, state.timelineStepsNs.length - 1));
-  return state.timelineStepsNs[idx] ?? null;
-}
-
-function activeL2Frame(): L2FrameRecord | null {
-  const frames = state.l2Data?.frames ?? [];
-  if (!frames.length) return null;
-  const cut = currentCutoffNs();
-  if (!cut) return frames[frames.length - 1];
-  const cutBig = BigInt(cut);
-  let chosen: L2FrameRecord | null = null;
-  for (const f of frames) {
-    const fTs = BigInt(state.clockMode === "exchange_diagnostic" ? f.exch_ts_ns : f.ts_ns);
-    if (fTs <= cutBig) chosen = f;
-    else break;
-  }
-  return chosen ?? frames[0];
-}
-
-function rebuildTimelineSteps(): void {
-  const stepSet = new Set<string>();
-  if (state.trackMode === "l2_orderbook" && state.l2Data?.frames.length) {
-    for (const f of state.l2Data.frames) {
-      stepSet.add(state.clockMode === "exchange_diagnostic" ? f.exch_ts_ns : f.ts_ns);
-    }
-  } else if (state.trackMode === "trade_klines" && state.klineData?.bars.length) {
-    for (const b of state.klineData.bars) {
-      stepSet.add(b.open_ts_ns);
-    }
-  } else if (state.quoteData?.points.length) {
-    for (const p of state.quoteData.points) {
-      stepSet.add(p.ts_ns);
-    }
-  } else if (state.l2Data?.frames.length) {
-    for (const f of state.l2Data.frames) {
-      stepSet.add(state.clockMode === "exchange_diagnostic" ? f.exch_ts_ns : f.ts_ns);
-    }
-  }
-  state.timelineStepsNs = Array.from(stepSet).sort((a, b) => {
-    const ba = BigInt(a);
-    const bb = BigInt(b);
-    return ba < bb ? -1 : ba > bb ? 1 : 0;
-  });
-  state.cursorIndex = Math.max(0, state.timelineStepsNs.length - 1);
-}
-
-async function refreshRecentTradesAtCursor(ver: number): Promise<void> {
-  const revId = state.dataInsp?.revision_id ?? null;
-  const cut = currentCutoffNs();
+async function pollTasksOnce(): Promise<void> {
   try {
-    const res = await queryRecentTrades({
-      dataRoot: state.dataRoot,
-      revisionId: revId,
-      market: state.market,
-      symbol: state.symbol,
-      clockMode: state.clockMode,
-      visibleCutoffNs: cut,
-      limit: 24,
-    });
-    if (ver !== state.sessionVersion) return;
-    state.recentTrades = res.trades;
+    state.tasks = await getBackgroundTasks();
+    const active = state.tasks.some((t) => ["queued", "running", "cancel_requested"].includes(t.state));
+    if (!active && state.taskPollTimer !== null) {
+      window.clearInterval(state.taskPollTimer);
+      state.taskPollTimer = null;
+    }
+    updateTopbarTaskBadge();
+    if (state.tasksModalOpen) renderTasksDialogBody();
   } catch {
-    if (ver !== state.sessionVersion) return;
-    state.recentTrades = [];
+    // ignore transient poll errors
   }
+}
+
+function ensureTaskPolling(): void {
+  if (state.taskPollTimer === null) {
+    state.taskPollTimer = window.setInterval(() => {
+      void pollTasksOnce();
+    }, 600);
+  }
+}
+
+function updateTopbarTaskBadge(): void {
+  const btn = document.getElementById("btn-open-tasks");
+  if (!btn) return;
+  const runningCount = state.tasks.filter((t) =>
+    ["queued", "running", "cancel_requested"].includes(t.state),
+  ).length;
+  const failedCount = state.tasks.filter((t) => t.state === "failed").length;
+  const label = runningCount > 0 ? `任务 (${runningCount} 运行中)` : failedCount > 0 ? `任务 (${failedCount} 失败)` : "任务";
+  btn.textContent = label;
+  btn.classList.toggle("danger", failedCount > 0 && runningCount === 0);
 }
 
 async function refreshAllDirectories(): Promise<void> {
   const ver = state.sessionVersion;
-  state.scanStatus = "正在扫描本地行情目录与研究目录…";
-  render();
+  state.scanStatus = "正在扫描并校验本地数据目录与研究工作区…";
+  renderPage();
   try {
     const [di, wi] = await Promise.all([
       inspectDataRoot(state.dataRoot, state.offline),
@@ -288,27 +348,128 @@ async function refreshAllDirectories(): Promise<void> {
     state.inventory = await inspectIndexInventory(state.dataRoot, di.revision_id);
     if (ver !== state.sessionVersion) return;
     if (state.inventory.markets.length && !state.inventory.markets.includes(state.market)) {
-      state.market = state.inventory.markets[0];
+      const preferred = state.inventory.markets.find((m) => m !== "UNKNOWN") ?? state.inventory.markets[0];
+      state.market = preferred;
     }
     if (state.inventory.symbols.length && !state.inventory.symbols.includes(state.symbol)) {
-      state.symbol = state.inventory.symbols[0];
+      const preferred = state.inventory.symbols.find((s) => s !== "UNKNOWN") ?? state.inventory.symbols[0];
+      state.symbol = preferred;
     }
     if (!state.selectedRunId && wi.runs.length > 0) {
       state.selectedRunId = String(wi.runs[0].run_id ?? "");
     }
-    state.scanStatus = `目录扫描完成：${di.source_kind} · 已校验分块 ${di.verified_chunks_total}/${di.indexed_chunks_total} · 导出文件 ${di.exported_files.length} · 回测运行 ${wi.runs_count}`;
+    state.scanStatus = `目录核验完成（${di.source_kind}）：已校验 ${di.verified_chunks_total}/${di.indexed_chunks_total} · 解码 ${di.decoded_chunks_total} · 盘口可接桥 ${di.book_bridgeable_chunks_total} · 导出文件 ${di.exported_files.length}`;
   } catch (err) {
     if (ver !== state.sessionVersion) return;
     state.scanStatus = `目录扫描失败：${String(err)}`;
   }
-  render();
+  renderPage();
 }
 
-async function loadReplayData(preserveCursor = false): Promise<void> {
-  const ver = state.sessionVersion;
+/**
+ * Rebuilds the full timeline step list for the selected track without leaking future values into rendered charts.
+ * Includes the natural minute open BEFORE the first received trade so dragging to step 0 strictly proves 0 trades!
+ */
+async function buildTimelineStepsForCurrentTrack(ver: number): Promise<void> {
   const revId = state.dataInsp?.revision_id ?? null;
+  const [fullKlines, fullL2, fullQuotes] = await Promise.all([
+    queryTradeKlines({
+      dataRoot: state.dataRoot,
+      revisionId: revId,
+      market: state.market,
+      symbol: state.symbol,
+      intervalNs: "60000000000",
+      clockMode: state.clockMode,
+      visibleCutoffNs: null,
+    }),
+    queryL2Frames({
+      dataRoot: state.dataRoot,
+      revisionId: revId,
+      market: state.market,
+      symbol: state.symbol,
+      clockMode: state.clockMode,
+      visibleCutoffNs: null,
+      limit: 5000,
+    }),
+    queryChartWindow({
+      dataRoot: state.dataRoot,
+      revisionId: revId,
+      market: state.market,
+      symbol: state.symbol,
+      maxBuckets: 480,
+      clockMode: state.clockMode,
+      visibleCutoffNs: null,
+    }),
+  ]);
+  if (ver !== state.sessionVersion) return;
+
+  // Auto-select available track if current track is empty
+  if (state.trackMode === "trade_klines" && !fullKlines.bars.length && fullL2.frames.length) {
+    state.trackMode = "l2_orderbook";
+  } else if (state.trackMode === "l2_orderbook" && !fullL2.frames.length && fullKlines.bars.length) {
+    state.trackMode = "trade_klines";
+  }
+
+  const steps = new Set<string>();
+  if (state.trackMode === "l2_orderbook" && fullL2.frames.length) {
+    for (const f of fullL2.frames) {
+      steps.add(state.clockMode === "exchange_diagnostic" ? f.exch_ts_ns : f.ts_ns);
+    }
+  } else if (state.trackMode === "trade_klines" && fullKlines.bars.length) {
+    // Include each minute open AND each minute close (plus first trade receive time if available)
+    // so step 0 at minute open (e.g. 14:24:00.000 UTC) occurs BEFORE the first received trade!
+    for (const b of fullKlines.bars) {
+      steps.add(b.open_ts_ns);
+      // Mid-minute sample step + close step so users can watch forming bars grow trade-by-trade!
+      const openBig = BigInt(b.open_ts_ns);
+      const closeBig = BigInt(b.close_ts_ns);
+      steps.add((openBig + (closeBig - openBig) / 2n).toString());
+      steps.add((closeBig - 1n).toString());
+    }
+    if (fullKlines.t1_ns && fullKlines.t1_ns !== "0") {
+      steps.add(fullKlines.t1_ns);
+    }
+  } else if (fullQuotes.points.length) {
+    for (const p of fullQuotes.points) {
+      steps.add(p.last_ts_ns || p.ts_ns);
+    }
+  }
+
+  state.fullTimelineStepsNs = Array.from(steps).sort((a, b) => {
+    const ba = BigInt(a);
+    const bb = BigInt(b);
+    return ba < bb ? -1 : ba > bb ? 1 : 0;
+  });
+  state.cursorIndex = Math.max(0, state.fullTimelineStepsNs.length - 1);
+
+  // Pre-fill download window bounds from real loaded data
+  if (state.fullTimelineStepsNs.length > 0) {
+    state.dlStartUtc = nsToInputUtc(state.fullTimelineStepsNs[0], state.dlStartUtc);
+    state.dlEndUtc = nsToInputUtc(
+      state.fullTimelineStepsNs[state.fullTimelineStepsNs.length - 1],
+      state.dlEndUtc,
+    );
+  }
+}
+
+/**
+ * Fetches ALL visible slices for the EXACT SAME `(selection, viewMode, visibleAt)` snapshot.
+ * Protected by monotonic `cursorRequestSeq` so out-of-order/stale async responses are dropped!
+ */
+async function refreshVisibleSnapshot(fitContent = false): Promise<void> {
+  const ver = state.sessionVersion;
+  state.cursorRequestSeq += 1;
+  const reqSeq = state.cursorRequestSeq;
+  const revId = state.dataInsp?.revision_id ?? null;
+  const cutNs = activeCutoffNs();
+  const l2Cursor =
+    cutNs ??
+    (state.fullTimelineStepsNs.length
+      ? state.fullTimelineStepsNs[state.fullTimelineStepsNs.length - 1]
+      : null);
+
   try {
-    const [qd, kd, l2d, cmp] = await Promise.all([
+    const [qd, kd, analytics, liq, l2List, recent, l2AsOf, cmp] = await Promise.all([
       queryChartWindow({
         dataRoot: state.dataRoot,
         revisionId: revId,
@@ -316,6 +477,7 @@ async function loadReplayData(preserveCursor = false): Promise<void> {
         symbol: state.symbol,
         maxBuckets: 480,
         clockMode: state.clockMode,
+        visibleCutoffNs: cutNs,
       }),
       queryTradeKlines({
         dataRoot: state.dataRoot,
@@ -324,6 +486,25 @@ async function loadReplayData(preserveCursor = false): Promise<void> {
         symbol: state.symbol,
         intervalNs: "60000000000",
         clockMode: state.clockMode,
+        visibleCutoffNs: cutNs,
+      }),
+      queryTradeAnalytics({
+        dataRoot: state.dataRoot,
+        revisionId: revId,
+        market: state.market,
+        symbol: state.symbol,
+        clockMode: state.clockMode,
+        visibleCutoffNs: cutNs,
+        minBigNotionalUsdt: state.largeThresholdUsdt,
+      }),
+      queryLiquidations({
+        dataRoot: state.dataRoot,
+        revisionId: revId,
+        market: state.market,
+        symbol: state.liqSymbolFilter === "ALL" ? null : state.symbol,
+        clockMode: state.clockMode,
+        visibleCutoffNs: cutNs,
+        limit: 20,
       }),
       queryL2Frames({
         dataRoot: state.dataRoot,
@@ -331,8 +512,29 @@ async function loadReplayData(preserveCursor = false): Promise<void> {
         market: state.market,
         symbol: state.symbol,
         clockMode: state.clockMode,
+        visibleCutoffNs: cutNs,
         limit: 2000,
       }),
+      queryRecentTrades({
+        dataRoot: state.dataRoot,
+        revisionId: revId,
+        market: state.market,
+        symbol: state.symbol,
+        clockMode: state.clockMode,
+        visibleCutoffNs: cutNs,
+        limit: 25,
+      }),
+      l2Cursor
+        ? queryL2AsOf({
+            dataRoot: state.dataRoot,
+            revisionId: revId,
+            market: state.market,
+            symbol: state.symbol,
+            clockMode: state.clockMode,
+            cursorTsNs: l2Cursor,
+            maxAgeNs: "30000000000",
+          })
+        : Promise.resolve(null),
       state.compareSymbol
         ? queryChartWindow({
             dataRoot: state.dataRoot,
@@ -341,46 +543,94 @@ async function loadReplayData(preserveCursor = false): Promise<void> {
             symbol: state.compareSymbol,
             maxBuckets: 480,
             clockMode: state.clockMode,
+            visibleCutoffNs: cutNs,
           })
         : Promise.resolve(null),
     ]);
-    if (ver !== state.sessionVersion) return;
+
+    // Drop stale response if user scrubbed, switched symbol, or changed clock while request was in flight!
+    if (ver !== state.sessionVersion || reqSeq !== state.cursorRequestSeq) return;
+
     state.quoteData = qd;
     state.klineData = kd;
-    state.l2Data = l2d;
+    state.analyticsData = analytics;
+    state.liqData = liq;
+    state.l2Data = l2List;
+    state.recentTrades = recent.trades;
+    state.l2AsOf = l2AsOf;
     state.compareData = cmp;
 
-    // Auto-select the best available track when current mode has no rows
-    if (!preserveCursor) {
-      if (state.trackMode === "l2_orderbook" && !l2d.frames.length && kd.bars.length) {
-        state.trackMode = "trade_klines";
-      } else if (state.trackMode === "trade_klines" && !kd.bars.length && l2d.frames.length) {
-        state.trackMode = "l2_orderbook";
-      }
-      rebuildTimelineSteps();
-    }
-    await refreshRecentTradesAtCursor(ver);
-    if (ver !== state.sessionVersion) return;
+    renderPage(fitContent);
   } catch (err) {
-    if (ver !== state.sessionVersion) return;
-    setActionFeedback("err", `行情查询失败：${String(err)}`);
+    if (ver !== state.sessionVersion || reqSeq !== state.cursorRequestSeq) return;
+    setFeedback("err", `行情查询失败：${String(err)}`);
+    renderPage();
   }
-  render();
 }
 
-async function runTool(
+async function loadFullMarketData(): Promise<void> {
+  const ver = state.sessionVersion;
+  await buildTimelineStepsForCurrentTrack(ver);
+  if (ver !== state.sessionVersion) return;
+  await refreshVisibleSnapshot(true);
+}
+
+function scheduleNextPlayStep(ver: number): void {
+  if (!state.isPlaying || ver !== state.sessionVersion) return;
+  if (state.cursorIndex >= state.fullTimelineStepsNs.length - 1) {
+    stopPlayback();
+    setFeedback("ok", "已回放至当前窗口末尾。");
+    renderPage();
+    return;
+  }
+
+  let delayMs = Math.max(40, Math.floor(380 / state.speedMultiplier));
+  if (state.playbackMode === "market_time" && state.cursorIndex + 1 < state.fullTimelineStepsNs.length) {
+    try {
+      const tCur = BigInt(state.fullTimelineStepsNs[state.cursorIndex]);
+      const tNext = BigInt(state.fullTimelineStepsNs[state.cursorIndex + 1]);
+      const deltaMs = Number((tNext - tCur) / 1_000_000n);
+      delayMs = Math.max(40, Math.min(2000, Math.floor(deltaMs / state.speedMultiplier)));
+    } catch {
+      // fallback to default step interval
+    }
+  }
+
+  state.playTimer = window.setTimeout(() => {
+    if (!state.isPlaying || ver !== state.sessionVersion) return;
+    state.cursorIndex = Math.min(state.fullTimelineStepsNs.length - 1, state.cursorIndex + 1);
+    void refreshVisibleSnapshot(false).then(() => {
+      scheduleNextPlayStep(ver);
+    });
+  }, delayMs);
+}
+
+function startPlayback(): void {
+  if (!state.fullTimelineStepsNs.length) return;
+  state.viewMode = "causal_replay";
+  state.pausedByModal = false;
+  if (state.cursorIndex >= state.fullTimelineStepsNs.length - 1) {
+    state.cursorIndex = 0;
+  }
+  state.isPlaying = true;
+  const ver = state.sessionVersion;
+  void refreshVisibleSnapshot(false).then(() => scheduleNextPlayStep(ver));
+}
+
+async function runMcpTool(
   server: "recorder" | "research",
   toolName: string,
   args: Record<string, unknown>,
+  refreshDir = true,
 ): Promise<Record<string, unknown> | null> {
   if (!state.cfg) return null;
   if (state.offline && server === "recorder" && toolName === "query_public_endpoint") {
-    setActionFeedback("err", "已阻断：当前为离线模式，禁止调用在线公开接口（请关闭离线模式后重试）。");
-    render();
+    setFeedback("err", "已阻断：当前为离线模式，禁止访问在线公开接口。");
+    renderPage();
     return null;
   }
-  setActionFeedback("warn", `正在调用 ${server}.${toolName}…`);
-  render();
+  setFeedback("warn", `正在调用 ${server}.${toolName}…`);
+  renderPage();
   try {
     const res = await mcpCallTool({
       server,
@@ -390,1270 +640,1446 @@ async function runTool(
       toolName,
       arguments: args,
     });
-    state.lastMcpResult = { server, tool: toolName, response: res };
+    state.lastMcpResult = { server, tool: toolName, arguments: args, response: res };
     const st = String(res.status ?? "OK").toUpperCase();
-    if (st === "BLOCKED" || st === "CONFLICT" || st === "FAILED") {
-      setActionFeedback("err", `${server}.${toolName} 返回 ${zhStatus(st)}：${String(res.error ?? res.reason ?? res.next_action ?? "")}`);
+    if (st === "BLOCKED" || st === "CONFLICT" || st === "FAILED" || st === "ERROR") {
+      setFeedback("err", `${server}.${toolName} 返回 ${zhStatus(st)}：${String(res.error ?? res.reason ?? res.next_action ?? "")}`);
     } else {
-      setActionFeedback("ok", `${server}.${toolName} 执行完成（${zhStatus(st)}）`);
+      setFeedback("ok", `${server}.${toolName} 执行完成（${zhStatus(st)}）`);
     }
-    await refreshAllDirectories();
+    if (refreshDir) {
+      await refreshAllDirectories();
+    } else {
+      renderPage();
+    }
     return res;
   } catch (err) {
-    state.lastMcpResult = { server, tool: toolName, error: String(err) };
-    setActionFeedback("err", `调用 ${toolName} 失败：${String(err)}`);
-    render();
+    state.lastMcpResult = { server, tool: toolName, arguments: args, error: String(err) };
+    setFeedback("err", `调用 ${server}.${toolName} 失败：${String(err)}`);
+    renderPage();
     return null;
   }
 }
 
-function startPlayback(): void {
-  if (!state.timelineStepsNs.length) return;
-  if (state.cursorIndex >= state.timelineStepsNs.length - 1) {
-    state.cursorIndex = 0;
-  }
-  state.isPlaying = true;
-  const intervalMs = Math.max(40, Math.floor(420 / state.speedMultiplier));
-  const ver = state.sessionVersion;
-  state.playTimer = window.setInterval(() => {
-    if (ver !== state.sessionVersion) {
-      stopPlayback();
-      return;
-    }
-    if (state.cursorIndex >= state.timelineStepsNs.length - 1) {
-      stopPlayback();
-      setActionFeedback("ok", "已回放至当前窗口末尾，点击“重播”可从头开始。");
-      render();
-      return;
-    }
-    state.cursorIndex += 1;
-    void refreshRecentTradesAtCursor(ver).then(() => {
-      if (ver === state.sessionVersion) render();
-    });
-    render();
-  }, intervalMs);
-  render();
-}
-
-function jumpToNextGap(): void {
-  const gaps = state.quoteData?.gap_segments ?? [];
-  const cur = currentCutoffNs();
-  if (!gaps.length || !cur) {
-    setActionFeedback("warn", "当前窗口未检测到数据缺口。");
-    render();
-    return;
-  }
-  const curBig = BigInt(cur);
-  // Find FIRST gap strictly AFTER current playback cursor T!
-  const nextGap = gaps.find(([gStart]) => BigInt(gStart) > curBig);
-  if (!nextGap) {
-    setActionFeedback("warn", "当前游标之后没有更多数据缺口。");
-    render();
-    return;
-  }
-  const targetBig = BigInt(nextGap[0]);
-  const idx = state.timelineStepsNs.findIndex((s) => BigInt(s) >= targetBig);
-  if (idx >= 0) {
+// ---------------------------------------------------------------------------
+// Same-Window <dialog> Download & Smart Backfill Workflow (Phase 2)
+// ---------------------------------------------------------------------------
+function openDownloadModal(triggerId: string): void {
+  state.lastFocusTriggerId = triggerId;
+  if (state.isPlaying) {
     stopPlayback();
-    state.cursorIndex = idx;
-    setActionFeedback("ok", `已定位到下一个缺口起点：${formatNsTimestamp(nextGap[0], state.timezone)}`);
-  } else {
-    setActionFeedback("warn", "未能在时间步序列中找到对应缺口位置。");
+    state.pausedByModal = true;
   }
-  render();
+  const recMkt = toRecorderMarket(state.market);
+  if (recMkt) state.dlMarket = recMkt;
+  if (state.symbol && state.symbol !== "UNKNOWN") state.dlSymbol = state.symbol;
+  state.downloadModalOpen = true;
+  renderDownloadDialogBody();
+  const dlg = document.getElementById("download-dialog") as HTMLDialogElement | null;
+  if (dlg && !dlg.open) {
+    dlg.showModal();
+  }
 }
 
-// ===========================================================================
-// Page 1: 数据与下载 (Data Catalog & Exported Real Files)
-// ===========================================================================
-function renderDataCatalogPage(): string {
-  const d = state.dataInsp;
-  const inv = state.inventory;
-  const recCaps = state.caps?.endpoints_catalog ?? [];
-  const filteredEps = recCaps
-    .filter((ep) => {
-      if (!state.capFilter) return true;
-      const q = state.capFilter.toLowerCase();
-      return ep.endpoint_id.toLowerCase().includes(q) || ep.path.toLowerCase().includes(q) || ep.market.toLowerCase().includes(q);
-    })
-    .slice(0, 30);
+function closeDownloadModal(): void {
+  state.downloadModalOpen = false;
+  const dlg = document.getElementById("download-dialog") as HTMLDialogElement | null;
+  if (dlg?.open) dlg.close();
+  if (state.pausedByModal) {
+    setFeedback("warn", "回放已在打开下载面板时自动暂停，收起后保持暂停状态。");
+    renderPage();
+  }
+  if (state.lastFocusTriggerId) {
+    document.getElementById(state.lastFocusTriggerId)?.focus();
+  }
+}
 
-  if (!d) return `<div class="card">尚未扫描数据目录。</div>`;
+function openTasksModal(triggerId: string): void {
+  state.lastFocusTriggerId = triggerId;
+  state.tasksModalOpen = true;
+  void pollTasksOnce();
+  renderTasksDialogBody();
+  const dlg = document.getElementById("tasks-dialog") as HTMLDialogElement | null;
+  if (dlg && !dlg.open) dlg.showModal();
+}
 
-  const totalBytes =
-    d.disk_usage.recorder_bytes +
-    d.disk_usage.vision_bytes +
-    d.disk_usage.rest_cache_bytes +
-    d.disk_usage.results_bytes;
+function closeTasksModal(): void {
+  state.tasksModalOpen = false;
+  const dlg = document.getElementById("tasks-dialog") as HTMLDialogElement | null;
+  if (dlg?.open) dlg.close();
+  if (state.lastFocusTriggerId) {
+    document.getElementById(state.lastFocusTriggerId)?.focus();
+  }
+}
+
+async function computeDownloadPreview(): Promise<void> {
+  const asOfNow = new Date().toISOString();
+  const streams = Array.from(state.dlStreams).filter((s) => !(state.dlMarket === "spot" && s === "liquidation"));
+  if (!streams.length) {
+    state.dlPreview = {
+      mode: state.downloadMode,
+      as_of_now_utc: asOfNow,
+      market: state.dlMarket,
+      symbol: state.dlSymbol,
+      streams: [],
+      include_baseline: false,
+      start_utc_ns: "0",
+      end_utc_ns: "0",
+      revision_id: state.dataInsp?.revision_id ?? null,
+      offline: state.offline,
+      request_arguments: {},
+      estimate_response: null,
+      plan_digest: "",
+      summary_text: "",
+      error: "请至少选择一条数据流。",
+    };
+    renderDownloadDialogBody();
+    return;
+  }
+
+  const startNs = isoToNs(state.dlStartUtc);
+  const endNs =
+    state.downloadMode === "smart_backfill"
+      ? (BigInt(Date.now()) * 1_000_000n).toString()
+      : isoToNs(state.dlEndUtc);
+
+  if (!startNs || !endNs || BigInt(endNs) <= BigInt(startNs)) {
+    state.dlPreview = {
+      mode: state.downloadMode,
+      as_of_now_utc: asOfNow,
+      market: state.dlMarket,
+      symbol: state.dlSymbol,
+      streams,
+      include_baseline: streams.includes("diff_depth"),
+      start_utc_ns: startNs ?? "0",
+      end_utc_ns: endNs ?? "0",
+      revision_id: state.dataInsp?.revision_id ?? null,
+      offline: state.offline,
+      request_arguments: {},
+      estimate_response: null,
+      plan_digest: "",
+      summary_text: "",
+      error: "时间范围无效：终点 UTC 必须严格晚于起点 UTC。",
+    };
+    renderDownloadDialogBody();
+    return;
+  }
+
+  const includeBaseline = streams.includes("diff_depth");
+  const reqArgs: Record<string, unknown> = {
+    action: "estimate",
+    market: state.dlMarket,
+    symbols: [state.dlSymbol.trim().toUpperCase()],
+    streams,
+    start_utc_ns: startNs,
+    end_utc_ns: endNs,
+    include_baseline: includeBaseline,
+    offline: state.offline,
+  };
+  if (state.dataInsp?.revision_id) {
+    reqArgs.revision_id = state.dataInsp.revision_id;
+  }
+
+  let estResp: Record<string, unknown> | null = null;
+  let estErr: string | null = null;
+  if (isTauriRuntime() && state.cfg) {
+    try {
+      estResp = await mcpCallTool({
+        server: "recorder",
+        cfg: state.cfg,
+        dataRoot: state.dataRoot,
+        workspaceRoot: state.workspaceRoot,
+        toolName: "manage_local_cache",
+        arguments: reqArgs,
+      });
+    } catch (e) {
+      estErr = String(e);
+    }
+  }
+
+  const planStr = JSON.stringify(reqArgs);
+  const planDigest = `plan_${planStr.length}_${BigInt(startNs).toString(16).slice(-6)}_${BigInt(endNs).toString(16).slice(-6)}`;
+  const summaryText = estResp
+    ? `固定截点 ${asOfNow} · 修订 ${String(estResp.revision_id ?? state.dataInsp?.revision_id ?? "未锁定")} · 预计净下载对象 ${String(estResp.missing_chunks ?? estResp.chunks_to_download ?? "未知")} · 预计字节 ${estResp.estimated_bytes !== undefined ? formatBytes(Number(estResp.estimated_bytes)) : "未知"}（${state.offline ? "离线本地核验，0 次网络请求" : "在线估算完成"}）`
+    : `固定截点 ${asOfNow} · ${state.dlMarket.toUpperCase()} ${state.dlSymbol} [${streams.join(", ")}]${includeBaseline ? "（含 L2 快照基线依赖）" : ""} · ${state.offline ? "当前为离线模式（0 次网络请求）" : "浏览器预览可保存离线估算请求 JSON"}`;
+
+  state.dlPreview = {
+    mode: state.downloadMode,
+    as_of_now_utc: asOfNow,
+    market: state.dlMarket,
+    symbol: state.dlSymbol.trim().toUpperCase(),
+    streams,
+    include_baseline: includeBaseline,
+    start_utc_ns: startNs,
+    end_utc_ns: endNs,
+    revision_id: String(estResp?.revision_id ?? state.dataInsp?.revision_id ?? "") || null,
+    offline: state.offline,
+    request_arguments: reqArgs,
+    estimate_response: estResp,
+    plan_digest: planDigest,
+    summary_text: summaryText,
+    error: estErr,
+  };
+  renderDownloadDialogBody();
+}
+
+async function submitDownloadPlan(): Promise<void> {
+  if (!state.dlPreview || state.dlPreview.error) return;
+  if (state.offline) {
+    setFeedback("err", "已阻断：离线模式下禁止触发在线下载（HTTP 请求数必须为 0）。请切换至在线模式后再提交。");
+    renderDownloadDialogBody();
+    renderPage();
+    return;
+  }
+  const prefetchArgs: Record<string, unknown> = {
+    ...state.dlPreview.request_arguments,
+    action: "prefetch",
+    offline: false,
+  };
+  if (isTauriRuntime() && state.cfg) {
+    const res = await runMcpTool("recorder", "manage_local_cache", prefetchArgs, false);
+    if (res) {
+      await refreshRemoteRecorderJobs();
+      closeDownloadModal();
+      openTasksModal("btn-open-tasks");
+    }
+  } else {
+    // Browser preview: export the exact canonical plan JSON
+    const blob = new Blob([JSON.stringify({ plan: state.dlPreview, prefetch_arguments: prefetchArgs }, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `download_plan_${state.dlPreview.market}_${state.dlPreview.symbol}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setFeedback("ok", "已保存规范下载计划 JSON（桌面端将直接提交至 Recorder Go JobCoordinator）。");
+    renderPage();
+  }
+}
+
+async function refreshRemoteRecorderJobs(): Promise<void> {
+  if (!isTauriRuntime() || !state.cfg) return;
+  try {
+    const res = await mcpCallTool({
+      server: "recorder",
+      cfg: state.cfg,
+      dataRoot: state.dataRoot,
+      workspaceRoot: state.workspaceRoot,
+      toolName: "manage_local_cache",
+      arguments: { action: "jobs", offline: state.offline },
+    });
+    const jobs = Array.isArray(res.jobs) ? (res.jobs as Array<Record<string, unknown>>) : [];
+    state.remoteRecorderJobs = jobs;
+    if (state.tasksModalOpen) renderTasksDialogBody();
+  } catch {
+    // ignore if recorder binary unavailable
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering helpers
+// ---------------------------------------------------------------------------
+function renderLegendHtml(): string {
+  const cut = activeCutoffNs();
+  if (state.trackMode === "trade_klines") {
+    const bars = state.klineData?.bars ?? [];
+    const targetBar = state.hoverInfo?.bar ?? (bars.length ? bars[bars.length - 1] : null);
+    if (!targetBar) {
+      return `<span>当前可见范围：<b>0 根 K 线 · 0 笔成交</b>${cut ? `（游标 T = ${esc(formatNsTimestamp(cut, state.timezone))} 之前尚未收到首笔成交）` : ""}</span>`;
+    }
+    const statusZh =
+      targetBar.bar_status === "forming"
+        ? '<span class="tag warn">形成中</span>'
+        : targetBar.bar_status === "late_revision"
+          ? '<span class="tag warn">迟到修订</span>'
+          : '<span class="tag ok">已收口</span>';
+    return `
+      <span>时间 <b>${esc(formatNsShortTime(targetBar.open_ts_ns, state.timezone))}</b></span>
+      <span>开 <b>${targetBar.open.toFixed(2)}</b></span>
+      <span>高 <b>${targetBar.high.toFixed(2)}</b></span>
+      <span>低 <b>${targetBar.low.toFixed(2)}</b></span>
+      <span>收 <b>${targetBar.close.toFixed(2)}</b></span>
+      <span>量 <b>${targetBar.volume.toFixed(4)}</b></span>
+      <span>VWAP <b>${targetBar.vwap.toFixed(2)}</b></span>
+      <span>笔数 <b>${targetBar.trade_count}</b></span>
+      ${statusZh}
+    `;
+  }
+  const q = state.hoverInfo?.quote ?? state.quoteData?.points[state.quoteData.points.length - 1] ?? null;
+  if (!q) return `<span class="sub">当前可见范围无盘口报价点。</span>`;
+  return `
+    <span>时间 <b>${esc(formatNsShortTime(q.last_ts_ns || q.ts_ns, state.timezone))}</b></span>
+    <span>中间价 <b>${q.close.toFixed(2)}</b></span>
+    <span>买一 <b>${q.bid.toFixed(2)}</b></span>
+    <span>卖一 <b>${q.ask.toFixed(2)}</b></span>
+    <span>样本 <b>${q.sample_count}</b></span>
+    <span class="tag neutral">${esc(q.source)}</span>
+  `;
+}
+
+function renderL2LadderCard(): string {
+  const asOf = state.l2AsOf;
+  const f = asOf?.frame ?? null;
+
+  if (!asOf || asOf.status === "NO_ORDERBOOK") {
+    return `
+      <article class="card">
+        <div class="card-head">
+          <h2>十档盘口深度 (L2)</h2>
+          <span class="tag neutral">无盘口数据</span>
+        </div>
+        <div class="card-pad">
+          <p class="sub">当前标的尚未导入 L2 盘口帧。可从“数据目录”导入真实盘口归档或通过下载面板补齐。</p>
+        </div>
+      </article>
+    `;
+  }
+
+  if (!f || asOf.stale) {
+    const winRange =
+      asOf.available_window_min_ns && asOf.available_window_max_ns
+        ? `${formatNsShortTime(asOf.available_window_min_ns, state.timezone)} – ${formatNsShortTime(asOf.available_window_max_ns, state.timezone)} ${state.timezone}`
+        : "未知窗口";
+    return `
+      <article class="card">
+        <div class="card-head">
+          <h2>十档盘口深度 (L2)</h2>
+          <span class="tag warn">${esc(zhStatus(asOf.status))}</span>
+        </div>
+        <div class="card-pad col-stack" style="gap:8px;">
+          <div class="note-box warn">${esc(asOf.message ?? "当前游标时刻无新鲜盘口，已拒绝展示过期旧簿。")}</div>
+          <div class="sub">可用盘口实录窗：<span class="mono">${esc(winRange)}</span>（共 ${asOf.total_frames_for_symbol} 帧）</div>
+          <div>
+            <button id="btn-jump-l2-window" class="sm primary">跳至盘口实录窗口 (${esc(winRange)})</button>
+          </div>
+        </div>
+      </article>
+    `;
+  }
+
+  const asks = f.asks.slice(0, 10);
+  const bids = f.bids.slice(0, 10);
+  const asksWithCum = asks.map((lv, idx) => ({
+    level: idx + 1,
+    px: lv[0],
+    qty: lv[1],
+    cum: asks.slice(0, idx + 1).reduce((s, x) => s + x[1], 0),
+  }));
+  const bidsWithCum = bids.map((lv, idx) => ({
+    level: idx + 1,
+    px: lv[0],
+    qty: lv[1],
+    cum: bids.slice(0, idx + 1).reduce((s, x) => s + x[1], 0),
+  }));
+  const maxCum = Math.max(
+    1e-9,
+    asksWithCum[asksWithCum.length - 1]?.cum ?? 0,
+    bidsWithCum[bidsWithCum.length - 1]?.cum ?? 0,
+  );
+  const ageMs = asOf.age_ns ? (Number(BigInt(asOf.age_ns)) / 1e6).toFixed(1) : "0.0";
 
   return `
-    <div class="grid-5">
-      <div class="kpi-box">
-        <div class="kpi-label">1. 目录索引分块</div>
-        <div class="kpi-val">${d.indexed_chunks_total}</div>
-        <div class="kpi-label">分区 ${d.partitions_total} · 版本 ${esc(d.revision_id ?? "无")}</div>
+    <article class="card">
+      <div class="card-head">
+        <h2>十档盘口深度 (L2)</h2>
+        <div class="row">
+          <span class="tag ok">正常 · 龄 ${esc(ageMs)}ms</span>
+          <span class="sub mono">UID ${esc(f.update_id)}</span>
+        </div>
       </div>
-      <div class="kpi-box">
-        <div class="kpi-label">2. 本地已缓存原始块</div>
-        <div class="kpi-val">${d.locally_cached_raw_total}</div>
-        <div class="kpi-label">本地缺失 ${d.missing_chunks_total} · 忽略 .partial ${d.partial_files_ignored}</div>
+      <div class="book-table-wrap">
+        <table aria-label="十档买卖盘口">
+          <thead>
+            <tr>
+              <th>方向 / 档位</th>
+              <th>价格</th>
+              <th>数量</th>
+              <th>累计量</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${asksWithCum
+              .slice()
+              .reverse()
+              .map((r) => {
+                const pct = Math.min(100, (r.cum / maxCum) * 100).toFixed(1);
+                return `<tr class="book-row-ask depth-row" style="--depth-pct:${pct}%" data-depth-side="ask" data-depth-level="${r.level}" data-px="${r.px}" data-qty="${r.qty}" data-cum="${r.cum}">
+                  <td class="down">卖 ${r.level} ▼</td>
+                  <td class="mono down">${r.px.toFixed(2)}</td>
+                  <td class="mono">${r.qty.toFixed(4)}</td>
+                  <td class="mono">${r.cum.toFixed(4)}</td>
+                </tr>`;
+              })
+              .join("")}
+          </tbody>
+        </table>
       </div>
-      <div class="kpi-box">
-        <div class="kpi-label">3. 逐字节 SHA-256 校验通过</div>
-        <div class="kpi-val">${d.verified_chunks_total}</div>
-        <div class="kpi-label">损坏 ${d.corrupted_chunks_total} · 清单 SHA ${d.manifest_sha_verified ? "已验证" : "未验证"}</div>
+      <div class="book-spread-bar">
+        <span>中间价 <b>${f.mid.toFixed(2)}</b></span>
+        <span>价差 <b>${f.spread.toFixed(2)}</b></span>
+        <span>前5失衡 <b>${(f.imb5 * 100).toFixed(1)}%</b></span>
       </div>
-      <div class="kpi-box">
-        <div class="kpi-label">4. 可解码压缩块</div>
-        <div class="kpi-val">${d.decoded_chunks_total}</div>
-        <div class="kpi-label">未知摘要 ${d.unknown_digest_chunks_total}</div>
+      <div class="book-table-wrap">
+        <table>
+          <tbody>
+            ${bidsWithCum
+              .map((r) => {
+                const pct = Math.min(100, (r.cum / maxCum) * 100).toFixed(1);
+                return `<tr class="book-row-bid depth-row" style="--depth-pct:${pct}%" data-depth-side="bid" data-depth-level="${r.level}" data-px="${r.px}" data-qty="${r.qty}" data-cum="${r.cum}">
+                  <td class="up">买 ${r.level} ▲</td>
+                  <td class="mono up">${r.px.toFixed(2)}</td>
+                  <td class="mono">${r.qty.toFixed(4)}</td>
+                  <td class="mono">${r.cum.toFixed(4)}</td>
+                </tr>`;
+              })
+              .join("")}
+          </tbody>
+        </table>
       </div>
-      <div class="kpi-box">
-        <div class="kpi-label">5. 可重建盘口块</div>
-        <div class="kpi-val">${d.book_bridgeable_chunks_total}</div>
-        <div class="kpi-label">占用 ${formatBytes(totalBytes)} · 离线拦截远程 ${d.remote_paths_blocked_offline}</div>
+      ${
+        state.selectedDepthRow
+          ? `<div class="card-pad sub">已选：${state.selectedDepthRow.side === "bid" ? "买" : "卖"}${state.selectedDepthRow.level} · 价 ${state.selectedDepthRow.price.toFixed(2)} · 量 ${state.selectedDepthRow.qty.toFixed(4)} · 名义额 ${formatUsdt(state.selectedDepthRow.notional)}</div>`
+          : `<div class="card-pad sub">帧时刻：${esc(formatNsTimestamp(f.ts_ns, state.timezone))} · 有效档位 买${bids.length}/卖${asks.length}</div>`
+      }
+    </article>
+  `;
+}
+
+function renderMarketPage(): string {
+  const isReplayPage = state.page === "market_replay";
+  const cut = activeCutoffNs();
+  const analytics = state.analyticsData;
+  const klines = state.klineData;
+  const liq = state.liqData;
+  const inv = state.inventory;
+  const availableMarkets = inv?.markets.length ? inv.markets : ["USD_M", "SPOT"];
+  const availableSymbols = inv?.symbols.length ? inv.symbols : ["BTCUSDT", "ETHUSDT", "SOLUSDT"];
+
+  const hasData =
+    (klines?.bars.length ?? 0) > 0 ||
+    (state.quoteData?.points.length ?? 0) > 0 ||
+    (state.l2Data?.frames.length ?? 0) > 0 ||
+    state.fullTimelineStepsNs.length > 0;
+
+  return `
+    <div class="card">
+      <div class="card-head">
+        <div class="row">
+          <h2>${esc(state.symbol)} · ${esc(state.market)}</h2>
+          <span class="tag ${state.viewMode === "causal_replay" ? "warn" : ""}">${esc(ZH.viewMode[state.viewMode])}</span>
+          <span class="tag neutral">${esc(ZH.clock[state.clockMode])}</span>
+          ${cut ? `<span class="sub mono">游标 T = ${esc(formatNsTimestamp(cut, state.timezone))}</span>` : ""}
+        </div>
+        <div class="row">
+          <button id="btn-view-full" class="sm" aria-pressed="${state.viewMode === "historical_full_window"}">历史全窗</button>
+          <button id="btn-view-causal" class="sm" aria-pressed="${state.viewMode === "causal_replay"}">从此处回放（因果游标）</button>
+          <button id="btn-clock-toggle" class="sm" title="切换策略可见接收时钟与交易所诊断时钟">切换时钟</button>
+          <label class="row sm">
+            <input type="checkbox" id="chk-vwap" ${state.showVwap ? "checked" : ""} /> VWAP
+          </label>
+        </div>
+      </div>
+      <div class="card-pad row">
+        <label class="sub">市场
+          <select id="sel-market">
+            ${availableMarkets.map((m) => `<option value="${esc(m)}" ${m === state.market ? "selected" : ""}>${esc(m)}</option>`).join("")}
+          </select>
+        </label>
+        <label class="sub">标的
+          <select id="sel-symbol">
+            ${availableSymbols.map((s) => `<option value="${esc(s)}" ${s === state.symbol ? "selected" : ""}>${esc(s)}</option>`).join("")}
+          </select>
+        </label>
+        <label class="sub">跨币对比 (%)
+          <select id="sel-compare">
+            <option value="">无对比</option>
+            ${availableSymbols
+              .filter((s) => s !== state.symbol)
+              .map((s) => `<option value="${esc(s)}" ${s === state.compareSymbol ? "selected" : ""}>${esc(s)}</option>`)
+              .join("")}
+          </select>
+        </label>
+        <div class="row" role="group" aria-label="行情轨道">
+          <button class="sm track-mode-btn" data-track-mode="trade_klines" aria-pressed="${state.trackMode === "trade_klines"}">真实成交 K 线</button>
+          <button class="sm track-mode-btn" data-track-mode="l2_orderbook" aria-pressed="${state.trackMode === "l2_orderbook"}">L2 十档盘口</button>
+          <button class="sm track-mode-btn" data-track-mode="quote_mid" aria-pressed="${state.trackMode === "quote_mid"}">盘口中间价</button>
+        </div>
+        <div class="row" style="margin-left:auto;">
+          <input id="browser-file-input" type="file" multiple accept=".jsonl,.ndjson,.csv" style="max-width:210px;" aria-label="导入本地真实 JSONL 或 CSV 文件" />
+          <button id="btn-pick-import-files" class="sm">导入本地文件</button>
+        </div>
       </div>
     </div>
 
     ${
-      inv?.status === "LEGACY_REBUILD_REQUIRED" || state.wsInsp?.legacy_index_warning
-        ? `<div class="warn-bar">⚠ ${esc(inv?.warning ?? state.wsInsp?.legacy_index_warning)}</div>`
+      !hasData
+        ? `<div class="card card-pad">
+             <div class="note-box">当前尚无已索引的真实行情数据。请点击上方“导入本地文件”或右上角“下载数据”载入真实归档（工作台严格禁止生成合成行情）。</div>
+           </div>`
         : ""
     }
 
-    <div class="notice-bar">下一步建议：${esc(d.next_action)}</div>
+    <div class="overview-grid">
+      <div class="col-stack">
+        <article class="card">
+          <div class="card-head">
+            <h2>价格与成交（${esc(ZH.tracks[state.trackMode])}）</h2>
+            <span class="sub">1 分钟自然归桶 · 交易时间归桶 + 接收时钟因果过滤</span>
+          </div>
+          <div id="chart-legend" class="chart-legend">${renderLegendHtml()}</div>
+          <div id="lwc-main" class="lwc-main-host" aria-label="行情主图"></div>
+          <div class="chart-attribution">
+            <span>Charting powered by <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">TradingView Lightweight Charts™</a> (v5.3.0 · Apache 2.0)</span>
+            <span class="mono">${klines ? `K 线 ${klines.returned_bars} 根 · 累计成交 ${klines.total_trades_in_window.toLocaleString()} 笔 · 累计量 ${klines.total_volume.toFixed(3)}` : ""}</span>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h2>Taker 主动流向与累计净主动额</h2>
+            <span class="sub mono">
+              ${
+                analytics
+                  ? `主动买 ${formatUsdt(analytics.total_buy_notional)} · 主动卖 ${formatUsdt(analytics.total_sell_notional)} · 净额 <b class="${analytics.net_taker_notional >= 0 ? "up" : "down"}">${formatUsdt(analytics.net_taker_notional)}</b>`
+                  : "—"
+              }
+            </span>
+          </div>
+          <div id="lwc-flow" class="lwc-flow-host" aria-label="Taker 主动流向图"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h2>大单聚合成交分布</h2>
+            <div class="row">
+              <span class="sub">≥10万: <b>${analytics?.large_100k_count ?? 0}</b> · ≥50万: <b>${analytics?.large_500k_count ?? 0}</b> · ≥100万: <b>${analytics?.large_1m_count ?? 0}</b></span>
+              <select id="sel-large-threshold" aria-label="大单阈值">
+                <option value="100000" ${state.largeThresholdUsdt === 100000 ? "selected" : ""}>≥ 10 万 USDT</option>
+                <option value="500000" ${state.largeThresholdUsdt === 500000 ? "selected" : ""}>≥ 50 万 USDT</option>
+                <option value="1000000" ${state.largeThresholdUsdt === 1000000 ? "selected" : ""}>≥ 100 万 USDT</option>
+              </select>
+            </div>
+          </div>
+          <canvas id="big-trades-canvas" class="scatter-canvas" aria-label="大单聚合成交散点图"></canvas>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h2>最大聚合成交 Top 20</h2>
+            <span class="sub">按名义额降序 · 严格与当前游标可见前缀同步</span>
+          </div>
+          <div class="scroll-box">
+            <table>
+              <thead>
+                <tr>
+                  <th>时刻 (${esc(state.timezone)})</th>
+                  <th>方向</th>
+                  <th>成交价</th>
+                  <th>数量</th>
+                  <th>名义额 (USDT)</th>
+                  <th>聚合成交 ID</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${
+                  (analytics?.top_trades ?? []).length
+                    ? (analytics?.top_trades ?? [])
+                        .map(
+                          (t) => `<tr>
+                            <td class="mono">${esc(formatNsShortTime(t.exch_ts_ns, state.timezone))}</td>
+                            <td class="${t.buyer_is_maker ? "down" : "up"}">${t.buyer_is_maker ? "主动卖 ▼" : "主动买 ▲"}</td>
+                            <td class="mono">${t.price.toFixed(2)}</td>
+                            <td class="mono">${t.qty.toFixed(4)}</td>
+                            <td class="mono"><b>${formatUsdt(t.notional_usdt)}</b></td>
+                            <td class="mono sub">${esc(t.agg_trade_id)}</td>
+                          </tr>`,
+                        )
+                        .join("")
+                    : `<tr><td colspan="6" style="text-align:center;" class="sub">当前可见范围无聚合成交记录</td></tr>`
+                }
+              </tbody>
+            </table>
+          </div>
+        </article>
+      </div>
+
+      <aside class="col-stack">
+        <article class="card">
+          <div class="card-head">
+            <h2>当前可见窗口统计</h2>
+            <span class="tag">${esc(ZH.viewMode[state.viewMode])}</span>
+          </div>
+          <div class="card-pad kpi-grid">
+            <div class="kpi-box">
+              <div class="k-label">累计成交笔数</div>
+              <div class="k-val">${(analytics?.total_trades ?? 0).toLocaleString()}</div>
+            </div>
+            <div class="kpi-box">
+              <div class="k-label">累计成交量</div>
+              <div class="k-val">${(analytics?.total_volume ?? 0).toFixed(3)}</div>
+            </div>
+            <div class="kpi-box">
+              <div class="k-label">可见 K 线数</div>
+              <div class="k-val">${klines?.returned_bars ?? 0}</div>
+            </div>
+            <div class="kpi-box">
+              <div class="k-label">净主动成交额</div>
+              <div class="k-val ${(analytics?.net_taker_notional ?? 0) >= 0 ? "up" : "down"}">${formatUsdt(analytics?.net_taker_notional ?? 0)}</div>
+            </div>
+          </div>
+        </article>
+
+        ${renderL2LadderCard()}
+
+        <article class="card">
+          <div class="card-head">
+            <h2>已观测强平 (forceOrder)</h2>
+            <select id="sel-liq-filter" aria-label="强平筛选">
+              <option value="CURRENT" ${state.liqSymbolFilter === "CURRENT" ? "selected" : ""}>${esc(state.symbol)}</option>
+              <option value="ALL" ${state.liqSymbolFilter === "ALL" ? "selected" : ""}>全部标的 (${liq?.symbols_observed.length ?? 0})</option>
+            </select>
+          </div>
+          <div class="card-pad">
+            <div class="sub">已观测 <b>${liq?.total_observed ?? 0}</b> 笔 · 总额 <b>${formatUsdt(liq?.total_notional_usdt ?? 0)}</b></div>
+            <div class="sub" style="margin-top:4px;">说明：Binance forceOrder 为按时间片推送的观测快照，不可等同全市场强平总量。</div>
+          </div>
+          <div class="scroll-box">
+            <table>
+              <thead>
+                <tr><th>标的</th><th>方向</th><th>均价</th><th>已成交/原量</th><th>名义额</th></tr>
+              </thead>
+              <tbody>
+                ${
+                  (liq?.records ?? []).length
+                    ? (liq?.records ?? [])
+                        .slice(0, 12)
+                        .map(
+                          (r) => `<tr>
+                            <td class="mono">${esc(r.symbol)}</td>
+                            <td class="${r.side === "SELL" ? "down" : "up"}">${esc(r.side)}</td>
+                            <td class="mono">${r.avg_price.toFixed(2)}</td>
+                            <td class="mono">${r.filled_qty.toFixed(3)} / ${r.orig_qty.toFixed(3)}</td>
+                            <td class="mono">${formatUsdt(r.notional_usdt)}</td>
+                          </tr>`,
+                        )
+                        .join("")
+                    : `<tr><td colspan="5" style="text-align:center;" class="sub">当前范围未观测到强平记录</td></tr>`
+                }
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h2>最近逐笔成交（≤ T）</h2>
+            <span class="sub">最多 25 笔</span>
+          </div>
+          <div class="scroll-box">
+            <table>
+              <thead>
+                <tr><th>时刻</th><th>方向</th><th>价格</th><th>数量</th></tr>
+              </thead>
+              <tbody>
+                ${
+                  state.recentTrades.length
+                    ? state.recentTrades
+                        .map(
+                          (t) => `<tr>
+                            <td class="mono">${esc(formatNsShortTime(t.ts_ns, state.timezone))}</td>
+                            <td class="${t.buyer_is_maker ? "down" : "up"}">${t.buyer_is_maker ? "卖 ▼" : "买 ▲"}</td>
+                            <td class="mono">${t.price.toFixed(2)}</td>
+                            <td class="mono">${t.qty.toFixed(4)}</td>
+                          </tr>`,
+                        )
+                        .join("")
+                    : `<tr><td colspan="4" style="text-align:center;" class="sub">游标 T 之前暂无成交</td></tr>`
+                }
+              </tbody>
+            </table>
+          </div>
+        </article>
+      </aside>
+    </div>
+
+    ${
+      isReplayPage || state.viewMode === "causal_replay"
+        ? `<div class="transport-bar" role="region" aria-label="回放控制条">
+            <div class="transport-row">
+              <button id="btn-play-toggle" class="primary sm">${state.isPlaying ? "暂停" : "播放"}</button>
+              <button id="btn-step-prev" class="sm" ${state.cursorIndex <= 0 ? "disabled" : ""}>上一步</button>
+              <button id="btn-step-next" class="sm" ${state.cursorIndex >= state.fullTimelineStepsNs.length - 1 ? "disabled" : ""}>下一步</button>
+              <select id="sel-play-mode" class="sm" aria-label="播放推进模式">
+                <option value="event_step" ${state.playbackMode === "event_step" ? "selected" : ""}>逐事件步进</option>
+                <option value="market_time" ${state.playbackMode === "market_time" ? "selected" : ""}>按市场时间间隔</option>
+              </select>
+              <select id="sel-speed" class="sm" aria-label="倍速">
+                ${[0.5, 1, 2, 5, 10].map((sp) => `<option value="${sp}" ${sp === state.speedMultiplier ? "selected" : ""}>${sp}x</option>`).join("")}
+              </select>
+              <button id="btn-next-gap" class="sm">跳至下一缺口</button>
+              <span class="sub mono" style="margin-left:auto;">第 ${state.fullTimelineStepsNs.length ? state.cursorIndex + 1 : 0}/${state.fullTimelineStepsNs.length} 步 · ${esc(formatNsTimestamp(cut, state.timezone))}</span>
+            </div>
+            <div class="transport-row">
+              <input id="replay-slider" class="transport-slider" type="range" min="0" max="${Math.max(0, state.fullTimelineStepsNs.length - 1)}" value="${state.cursorIndex}" aria-label="因果游标位置" />
+              <button id="btn-query-orderbook-reconstruct" class="sm" title="调用 Recorder query_orderbook(mode=reconstruct, depth_levels=10)">重建十档盘口 (MCP)</button>
+              <button id="btn-open-freeze-confirm" class="sm primary" title="将当前选区冻结为研究数据集">冻结选区为研究集</button>
+            </div>
+            ${
+              state.freezeConfirmOpen
+                ? `<div class="note-box">
+                     <b>确认冻结研究数据集：</b> 市场=${esc(state.market)} · 标的=${esc(state.symbol)} · 数据窗 [${esc(formatNsShortTime(state.fullTimelineStepsNs[0], state.timezone))}, ${esc(formatNsShortTime(cut ?? state.fullTimelineStepsNs[state.fullTimelineStepsNs.length - 1], state.timezone))}) · as_of=${esc(formatNsTimestamp(cut, state.timezone))}
+                     <div class="row" style="margin-top:8px;">
+                       <button id="btn-confirm-freeze" class="sm primary">确认冻结</button>
+                       <button id="btn-cancel-freeze" class="sm">取消</button>
+                     </div>
+                   </div>`
+                : ""
+            }
+          </div>`
+        : ""
+    }
+  `;
+}
+
+function renderCatalogPage(): string {
+  const di = state.dataInsp;
+  return `
+    <div class="card">
+      <div class="card-head">
+        <h2>本地数据目录与逐字节 SHA-256 校验</h2>
+        <div class="row">
+          <button id="btn-pick-data-root" class="sm">选择数据目录</button>
+          <button id="btn-rescan-dirs" class="sm primary">重新校验目录</button>
+          <button id="btn-pick-import-files" class="sm">后台导入文件</button>
+        </div>
+      </div>
+      <div class="card-pad col-stack" style="gap:10px;">
+        <div class="sub mono">数据根目录：${esc(state.dataRoot)} · 状态：<b>${esc(zhStatus(di?.status))}</b> · ${esc(state.scanStatus)}</div>
+        <div class="kpi-grid">
+          <div class="kpi-box"><div class="k-label">清单已索引分块</div><div class="k-val">${di?.indexed_chunks_total ?? 0}</div></div>
+          <div class="kpi-box"><div class="k-label">本地已缓存原始块</div><div class="k-val">${di?.locally_cached_raw_total ?? 0}</div></div>
+          <div class="kpi-box"><div class="k-label">SHA-256 通过</div><div class="k-val up">${di?.verified_chunks_total ?? 0}</div></div>
+          <div class="kpi-box"><div class="k-label">完整解压至 EOF</div><div class="k-val up">${di?.decoded_chunks_total ?? 0}</div></div>
+          <div class="kpi-box"><div class="k-label">L2 盘口可接桥</div><div class="k-val">${di?.book_bridgeable_chunks_total ?? 0}</div></div>
+          <div class="kpi-box"><div class="k-label">损坏分块</div><div class="k-val ${(di?.corrupted_chunks_total ?? 0) > 0 ? "down" : ""}">${di?.corrupted_chunks_total ?? 0}</div></div>
+        </div>
+        <div class="row">
+          <button id="btn-rec-cache-inspect" class="sm">Recorder 缓存检查 (MCP)</button>
+          <button id="btn-rec-overview" class="sm">Recorder 行情总览 (MCP)</button>
+          <button id="btn-rec-jobs" class="sm">查询 Recorder 任务</button>
+          <button id="btn-run-diag" class="sm">工具链自检</button>
+        </div>
+      </div>
+    </div>
 
     <div class="card">
-      <h3>
-        真实导出行情文件（${d.exported_files.length} 个）· 当前回放索引：L2 ${inv?.l2_frames_count ?? 0} 帧 / 成交 ${inv?.trades_count ?? 0} 笔 / 报价 ${inv?.quotes_count ?? 0} 条
-        <span class="row-flex">
-          <button class="btn btn-primary" id="btn-import-all-exported" ${d.exported_files.length === 0 ? "disabled" : ""}>导入全部已发现真实文件</button>
-          <button class="btn" id="btn-pick-real-files">导入本地真实文件 (JSONL/CSV)</button>
-        </span>
-      </h3>
-      <div class="scroll-table">
+      <div class="card-head">
+        <h2>本地已导出行情文件 (${di?.exported_files.length ?? 0})</h2>
+        <span class="sub">点击单文件可通过后台可取消任务导入本地 SQLite v2 索引</span>
+      </div>
+      <div class="scroll-box">
         <table>
-          <thead><tr><th>文件名</th><th>格式</th><th>市场 / 交易对</th><th>数据层</th><th>体积</th><th>SHA-256</th><th>操作</th></tr></thead>
+          <thead><tr><th>文件名</th><th>市场/标的</th><th>可用图层</th><th>大小</th><th>SHA-256 (前12位)</th><th>操作</th></tr></thead>
           <tbody>
             ${
-              d.exported_files
-                .map(
-                  (f, idx) => `
-                  <tr>
-                    <td title="${esc(f.file_path)}">${esc(f.file_name)}</td>
-                    <td>${esc(f.format.toUpperCase())}</td>
-                    <td>${esc(f.market ?? "—")} / ${esc(f.symbol ?? "—")}</td>
-                    <td>${f.available_layers.map((l) => `<span class="badge badge-info">${esc(zhLayer(l))}</span>`).join(" ") || "—"}</td>
-                    <td>${formatBytes(f.size_bytes)}</td>
-                    <td>${esc(f.sha256.slice(0, 12))}…</td>
-                    <td>
-                      <button class="btn btn-import-one" data-file-idx="${idx}" ${!isTauriRuntime() ? "disabled" : ""}>导入到回放索引</button>
-                    </td>
-                  </tr>`,
-                )
-                .join("") || `<tr><td colspan="7">未在目录中发现已导出的 JSONL/CSV 文件。点击右上角“导入本地真实文件”直接加载。</td></tr>`
+              (di?.exported_files ?? []).length
+                ? (di?.exported_files ?? [])
+                    .map(
+                      (f, idx) => `<tr>
+                        <td class="mono">${esc(f.file_name)}</td>
+                        <td class="mono">${esc(f.market ?? "UNKNOWN")} / ${esc(f.symbol ?? "UNKNOWN")}</td>
+                        <td>${f.available_layers.map((l) => `<span class="tag neutral">${esc(l)}</span>`).join(" ")}</td>
+                        <td class="mono">${esc(formatBytes(f.size_bytes))}</td>
+                        <td class="mono sub">${esc(f.sha256.slice(0, 12))}</td>
+                        <td><button class="sm primary btn-import-one" data-file-idx="${idx}">后台导入</button></td>
+                      </tr>`,
+                    )
+                    .join("")
+                : `<tr><td colspan="6" style="text-align:center;" class="sub">未检测到导出 JSONL / CSV 文件</td></tr>`
             }
           </tbody>
         </table>
       </div>
     </div>
 
-    <div class="grid-2">
-      <div class="card">
-        <h3>目录分区与五项覆盖率分母 <span>${statusBadge(d.status)}</span></h3>
-        <div class="scroll-table">
-          <table>
-            <thead><tr><th>分区</th><th>市场/标的</th><th>数据流</th><th>索引</th><th>缓存</th><th>SHA校验</th><th>可解码</th><th>可建盘口</th><th>缺口</th><th>损坏</th></tr></thead>
-            <tbody>
-              ${
-                d.partitions
-                  .map(
-                    (p) => `<tr>
-                      <td>${esc(p.partition_id)}</td>
-                      <td>${esc(p.market)}/${esc(p.symbol)}</td>
-                      <td>${esc(p.stream)}</td>
-                      <td>${p.indexed_chunks}</td>
-                      <td>${p.cached_chunks}</td>
-                      <td>${p.verified_chunks}</td>
-                      <td>${p.decoded_chunks}</td>
-                      <td>${p.book_bridgeable_chunks}</td>
-                      <td>${p.gap_chunks}</td>
-                      <td>${p.corrupted_chunks}</td>
-                    </tr>`,
-                  )
-                  .join("") || `<tr><td colspan="10">当前目录无 Recorder 分区索引</td></tr>`
-              }
-            </tbody>
-          </table>
-        </div>
+    <div class="card">
+      <div class="card-head">
+        <h2>独立性能 Benchmark（严格隔离缓存，不污染业务目录）</h2>
+        <span class="tag neutral">workbench-bench</span>
       </div>
-
-      <div class="card">
-        <h3>Recorder MCP 与研究目录操作</h3>
-        <div class="row-flex" style="margin-bottom:8px;">
-          <button class="btn" id="btn-rec-overview">市场概览</button>
-          <button class="btn" id="btn-rec-cache-inspect">校验本地缓存 (inspect)</button>
-          <button class="btn" id="btn-rec-cache-estimate">估算下载窗口</button>
-          <button class="btn btn-primary" id="btn-rec-prefetch">有界预取下载</button>
-          <button class="btn" id="btn-rec-jobs">下载任务列表</button>
-          <button class="btn" id="btn-res-inspect">研究数据集核验</button>
+      <div class="card-pad col-stack" style="gap:8px;">
+        <div class="row">
+          <select id="sel-bench-suite">
+            ${state.benchSuites.map((s) => `<option value="${esc(s.id)}" ${s.id === state.benchSelectedSuite ? "selected" : ""}>${esc(s.id)} (${esc(s.data_origin)})</option>`).join("")}
+          </select>
+          <button id="btn-run-bench" class="sm primary" ${state.benchRunning ? "disabled" : ""}>${state.benchRunning ? "运行中…" : "运行隔离基准"}</button>
         </div>
-        <div class="row-flex" style="margin-bottom:8px;">
-          <input class="input" id="cap-filter-input" style="flex:1;" placeholder="检索 124 个币安公开接口 (endpoint_id / path / market)…" value="${esc(state.capFilter)}" />
-        </div>
-        <div class="scroll-table" style="max-height:190px;">
-          <table>
-            <thead><tr><th>接口 ID</th><th>市场</th><th>传输</th><th>路径</th><th>状态</th></tr></thead>
-            <tbody>
-              ${filteredEps.map((e) => `<tr><td>${esc(e.endpoint_id)}</td><td>${esc(e.market)}</td><td>${esc(e.transport)}</td><td>${esc(e.path)}</td><td>${esc(e.status)}</td></tr>`).join("")}
-            </tbody>
-          </table>
-        </div>
+        ${state.benchReport ? `<pre class="json-box">${esc(JSON.stringify(state.benchReport, null, 2))}</pre>` : ""}
       </div>
     </div>
   `;
 }
 
-// ===========================================================================
-// Page 2: 行情回放 (Real L2 Orderbook + 1m Trade K-lines + Quote Mid Track)
-// ===========================================================================
-function renderOrderbookLadder(frame: L2FrameRecord | null): string {
-  if (!frame) {
-    return `<div class="muted" style="padding:12px 0;">当前交易对暂无真实 L2 十档盘口帧。请在“数据与下载”导入 <code>orderbook_recorder_*.jsonl</code>。</div>`;
-  }
-  const asks = frame.asks.slice(0, 10);
-  const bids = frame.bids.slice(0, 10);
-
-  // Compute cumulative depth for asks (from best ask outward) and bids (from best bid outward)
-  let askCum = 0;
-  const askRows = asks.map(([px, qty], i) => {
-    askCum += qty;
-    return { level: i + 1, price: px, qty, cumQty: askCum, notional: px * qty };
-  });
-  let bidCum = 0;
-  const bidRows = bids.map(([px, qty], i) => {
-    bidCum += qty;
-    return { level: i + 1, price: px, qty, cumQty: bidCum, notional: px * qty };
-  });
-  const maxCum = Math.max(askCum, bidCum, 1e-9);
-
-  // Display asks reversed (Ask 10 at top, Ask 1 right above mid)
-  const askHtml = [...askRows]
-    .reverse()
-    .map((r) => {
-      const pct = Math.min(100, (r.cumQty / maxCum) * 100);
-      const isSel = state.selectedDepthRow?.side === "ask" && state.selectedDepthRow.level === r.level;
-      return `
-        <div class="depth-row ${isSel ? "selected" : ""}" data-depth-side="ask" data-depth-level="${r.level}" data-px="${r.price}" data-qty="${r.qty}" data-cum="${r.cumQty}">
-          <div class="depth-bar depth-ask-bar" style="width:${pct.toFixed(1)}%;"></div>
-          <span class="ask-px">${r.price.toFixed(2)}</span>
-          <span style="text-align:right;">${r.qty.toFixed(3)}</span>
-          <span style="text-align:right;color:var(--muted);">${r.cumQty.toFixed(3)}</span>
-        </div>`;
-    })
-    .join("");
-
-  const bidHtml = bidRows
-    .map((r) => {
-      const pct = Math.min(100, (r.cumQty / maxCum) * 100);
-      const isSel = state.selectedDepthRow?.side === "bid" && state.selectedDepthRow.level === r.level;
-      return `
-        <div class="depth-row ${isSel ? "selected" : ""}" data-depth-side="bid" data-depth-level="${r.level}" data-px="${r.price}" data-qty="${r.qty}" data-cum="${r.cumQty}">
-          <div class="depth-bar depth-bid-bar" style="width:${pct.toFixed(1)}%;"></div>
-          <span class="bid-px">${r.price.toFixed(2)}</span>
-          <span style="text-align:right;">${r.qty.toFixed(3)}</span>
-          <span style="text-align:right;color:var(--muted);">${r.cumQty.toFixed(3)}</span>
-        </div>`;
-    })
-    .join("");
-
-  return `
-    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;font-size:11px;color:var(--muted);padding:0 6px 4px 6px;">
-      <span>价格</span><span style="text-align:right;">数量</span><span style="text-align:right;">累计深度</span>
-    </div>
-    <div class="depth-ladder">${askHtml}</div>
-    <div class="depth-mid-strip">
-      <span>中价 <strong>${frame.mid.toFixed(2)}</strong></span>
-      <span>价差 ${frame.spread.toFixed(2)}</span>
-      <span>失衡(5) ${(frame.imb5 * 100).toFixed(1)}%</span>
-    </div>
-    <div class="depth-ladder">${bidHtml}</div>
-    <div class="muted" style="margin-top:6px;font-family:var(--font-mono);font-size:11px;">
-      UID: ${esc(frame.update_id)} · 分块: ${esc(frame.source_chunk_id || "—")} · 来源: ${esc(frame.source)}
-    </div>
-    ${
-      state.selectedDepthRow
-        ? `<div class="notice-bar" style="margin-top:6px;">
-            选中档位：${state.selectedDepthRow.side === "ask" ? "卖" : "买"}${state.selectedDepthRow.level} · 价 ${state.selectedDepthRow.price.toFixed(2)} · 量 ${state.selectedDepthRow.qty.toFixed(4)} · 累计 ${state.selectedDepthRow.cumQty.toFixed(4)} · 名义价值 ${state.selectedDepthRow.notional.toFixed(2)}
-          </div>`
-        : ""
-    }
-  `;
-}
-
-function renderMarketReplayPage(): string {
-  const frame = activeL2Frame();
-  const totalSteps = state.timelineStepsNs.length;
-  const curIdx = totalSteps ? Math.min(state.cursorIndex, totalSteps - 1) : 0;
-  const curTs = currentCutoffNs();
-  const atStart = curIdx <= 0;
-  const atEnd = totalSteps === 0 || curIdx >= totalSteps - 1;
-  const eps = state.caps?.endpoints_catalog ?? [];
-
-  const availableMarkets = Array.from(new Set(["USD_M", "SPOT", "COIN_M", ...(state.inventory?.markets ?? [])]));
-  const availableSymbols = Array.from(new Set(["BTCUSDT", "ETHUSDT", "SOLUSDT", ...(state.inventory?.symbols ?? [])]));
-
+function renderResearchPage(): string {
+  const wi = state.wsInsp;
   return `
     <div class="card">
-      <div class="row-flex" style="justify-content:space-between;">
-        <div class="row-flex">
-          <label class="muted">市场
-            <select id="sel-market">
-              ${availableMarkets.map((m) => `<option value="${esc(m)}" ${state.market === m ? "selected" : ""}>${esc(m)}</option>`).join("")}
-            </select>
-          </label>
-          <label class="muted">交易对
-            <select id="sel-symbol">
-              ${availableSymbols.map((s) => `<option value="${esc(s)}" ${state.symbol === s ? "selected" : ""}>${esc(s)}</option>`).join("")}
-            </select>
-          </label>
-          <label class="muted">对比标的
-            <select id="sel-compare">
-              <option value="">无对比</option>
-              ${availableSymbols.filter((s) => s !== state.symbol).map((s) => `<option value="${esc(s)}" ${state.compareSymbol === s ? "selected" : ""}>${esc(s)}</option>`).join("")}
-            </select>
-          </label>
-          <div class="row-flex" role="group" aria-label="行情视图模式">
-            ${(["l2_orderbook", "trade_klines", "quote_mid"] as ReplayTrackMode[])
-              .map(
-                (tm) =>
-                  `<button class="btn track-mode-btn" data-track-mode="${tm}" aria-pressed="${state.trackMode === tm ? "true" : "false"}">${esc(ZH.trackModes[tm])}</button>`,
-              )
-              .join("")}
-          </div>
+      <div class="card-head">
+        <h2>研究工作区与实验流水线 (BinanceResearchMCP)</h2>
+        <div class="row">
+          <button id="btn-pick-ws-root" class="sm">切换研究工作区</button>
+          <button id="btn-res-inspect" class="sm">查询数据集</button>
+          <button id="btn-jobs-refresh" class="sm">查询研究任务</button>
         </div>
-        <div class="row-flex">
-          <button class="btn" id="btn-clock-toggle" aria-pressed="${state.clockMode === "exchange_diagnostic" ? "true" : "false"}">
-            ${esc(ZH.clock[state.clockMode])}
-          </button>
-          <button class="btn" id="btn-tz-toggle" aria-pressed="${state.timezone === "Local" ? "true" : "false"}">
-            时区：${state.timezone === "UTC" ? "UTC" : "本地"}
-          </button>
-          <button class="btn" id="btn-query-orderbook-reconstruct">重建历史盘口 (MCP)</button>
-          <button class="btn btn-primary" id="btn-open-freeze-confirm">冻结选区</button>
+      </div>
+      <div class="card-pad col-stack" style="gap:10px;">
+        <div class="sub mono">工作区：${esc(state.workspaceRoot)} · 数据集 ${wi?.datasets_count ?? 0} · 实验 ${wi?.experiments_count ?? 0} · 模型 ${wi?.models_count ?? 0} · 回测运行 ${wi?.runs_count ?? 0}</div>
+        <div class="row">
+          <button id="btn-step1-register" class="sm primary">1. 注册候选实验</button>
+          <button id="btn-res-export-feat" class="sm">2. 导出因果特征</button>
+          <button id="btn-res-train" class="sm">3. Walk-Forward 训练</button>
+          <button id="btn-step2-validate" class="sm">4. 验证策略门禁</button>
+          <button id="btn-step3-backtest" class="sm primary">5. 运行 Nautilus 回测（后台任务）</button>
         </div>
+        ${state.lastMcpResult ? `<pre class="json-box">${esc(JSON.stringify(state.lastMcpResult, null, 2))}</pre>` : ""}
       </div>
     </div>
+  `;
+}
 
-    ${
-      state.freezeConfirmOpen
-        ? `<div class="card" style="border-color:var(--accent);">
-            <h3>确认冻结数据集选区 <span>${statusBadge("FROZEN")}</span></h3>
-            <div class="muted" style="margin-bottom:8px;">
-              市场：<strong>${esc(state.market)}</strong> · 交易对：<strong>${esc(state.symbol)}</strong> · 时钟策略：<strong>${esc(state.clockMode === "strategy_visible" ? "recorder_receive_utc_ns" : "exchange_event_utc_ns")}</strong> · Revision：<strong>${esc(state.dataInsp?.revision_id ?? "无")}</strong><br/>
-              窗口起点：<code>${esc(state.timelineStepsNs[0] ?? "0")}</code> (${esc(formatNsTimestamp(state.timelineStepsNs[0], state.timezone))})<br/>
-              当前回放截止游标 T：<code>${esc(curTs ?? "0")}</code> (${esc(formatNsTimestamp(curTs, state.timezone))})
-            </div>
-            <div class="row-flex">
-              <button class="btn btn-primary" id="btn-confirm-freeze">确认调用 freeze_dataset</button>
-              <button class="btn" id="btn-cancel-freeze">取消</button>
-            </div>
-          </div>`
-        : ""
-    }
-
-    <div class="grid-replay">
-      <div class="card">
-        <h3>
-          真实行情画布 · ${esc(ZH.trackModes[state.trackMode])}
-          <span class="muted">游标 T：${esc(formatNsTimestamp(curTs, state.timezone))}</span>
-        </h3>
-        <div class="canvas-wrap">
-          <canvas id="replay-canvas"></canvas>
-        </div>
-        <div class="row-flex" style="margin-top:8px;justify-content:space-between;">
-          <span class="muted">
-            ${
-              state.trackMode === "trade_klines"
-                ? `1 分钟成交 K 线：共 ${state.klineData?.returned_bars ?? 0} 根 · 累计成交 ${state.klineData?.total_trades_in_window ?? 0} 笔 · 成交量 ${(state.klineData?.total_volume ?? 0).toFixed(3)}`
-                : `报价/盘口轨：原始记录 ${state.quoteData?.total_rows_in_window ?? 0} 条 · 缺口 ${state.quoteData?.gap_segments.length ?? 0} 处 · L2 帧 ${state.l2Data?.total_frames_in_window ?? 0}`
-            }
-          </span>
-          <span class="muted">快捷键：空格 播放/暂停 · ←/→ 逐帧步进</span>
-        </div>
+function renderHistoryPage(): string {
+  const runs = state.wsInsp?.runs ?? [];
+  return `
+    <div class="card">
+      <div class="card-head">
+        <h2>历史回测运行与产物追溯 (${runs.length})</h2>
+        <button id="btn-rescan-dirs" class="sm">刷新运行记录</button>
       </div>
-
-      <div style="display:flex;flex-direction:column;gap:12px;">
-        <div class="card">
-          <h3>十档盘口深度 <span>${frame ? statusBadge(frame.health === 1 ? "LIVE" : "GAP") : statusBadge("EMPTY")}</span></h3>
-          ${renderOrderbookLadder(frame)}
-        </div>
-        <div class="card">
-          <h3>最近逐笔成交（≤ T）<span class="muted">${state.recentTrades.length} 笔</span></h3>
-          <div class="scroll-table" style="max-height:175px;">
-            <table>
-              <thead><tr><th>时间</th><th>价格</th><th>数量</th><th>方向</th></tr></thead>
-              <tbody>
-                ${
-                  state.recentTrades
+      <div class="scroll-box">
+        <table>
+          <thead><tr><th>Run ID</th><th>市场/标的</th><th>状态</th><th>策略/候选</th><th>操作</th></tr></thead>
+          <tbody>
+            ${
+              runs.length
+                ? runs
                     .map(
-                      (tr) => `<tr>
-                        <td>${esc(formatNsShortTime(state.clockMode === "exchange_diagnostic" ? tr.exch_ts_ns : tr.ts_ns, state.timezone))}</td>
-                        <td class="${tr.buyer_is_maker ? "ask-px" : "bid-px"}">${tr.price.toFixed(2)}</td>
-                        <td>${tr.qty.toFixed(4)}</td>
-                        <td>${tr.buyer_is_maker ? "主动卖" : "主动买"}</td>
+                      (r) => `<tr>
+                        <td class="mono">${esc(r.run_id)}</td>
+                        <td class="mono">${esc(r.market ?? "")} / ${esc(r.symbol ?? "")}</td>
+                        <td><span class="tag">${esc(zhStatus(String(r.status ?? "")))}</span></td>
+                        <td class="mono sub">${esc(r.candidate_id ?? "")}</td>
+                        <td><button class="sm btn-read-run" data-run-id="${esc(r.run_id)}">读取成交产物</button></td>
                       </tr>`,
                     )
-                    .join("") || `<tr><td colspan="4">当前游标前暂无逐笔成交</td></tr>`
-                }
-              </tbody>
-            </table>
-          </div>
-        </div>
+                    .join("")
+                : `<tr><td colspan="5" style="text-align:center;" class="sub">当前研究工作区暂无历史运行记录</td></tr>`
+            }
+          </tbody>
+        </table>
       </div>
+      ${state.artifactPage ? `<div class="card-pad"><pre class="json-box">${esc(JSON.stringify(state.artifactPage, null, 2))}</pre></div>` : ""}
     </div>
-
-    <div class="transport-bar" aria-label="回放控制栏">
-      <button class="btn btn-primary" id="btn-play-toggle" aria-pressed="${state.isPlaying ? "true" : "false"}" ${totalSteps === 0 ? "disabled" : ""}>
-        ${state.isPlaying ? "暂停" : atEnd && totalSteps > 0 ? "重播" : "播放"}
-      </button>
-      <button class="btn" id="btn-step-prev" ${atStart ? "disabled" : ""}>上一步</button>
-      <button class="btn" id="btn-step-next" ${atEnd ? "disabled" : ""}>下一步</button>
-      <label class="muted">倍速
-        <select id="sel-speed">
-          ${[1, 4, 16, 60].map((sp) => `<option value="${sp}" ${state.speedMultiplier === sp ? "selected" : ""}>${sp}×</option>`).join("")}
-        </select>
-      </label>
-      <input
-        class="transport-slider"
-        id="replay-slider"
-        type="range"
-        min="0"
-        max="${Math.max(0, totalSteps - 1)}"
-        value="${curIdx}"
-        ${totalSteps <= 1 ? "disabled" : ""}
-        aria-label="回放时间进度"
-      />
-      <button class="btn" id="btn-next-gap" ${totalSteps === 0 ? "disabled" : ""}>下一缺口</button>
-      <span class="muted" role="status" aria-live="polite" style="font-family:var(--font-mono);">
-        ${totalSteps > 0 ? `第 ${curIdx + 1}/${totalSteps} 步 · ${formatNsShortTime(curTs, state.timezone)}${frame ? ` · 买一 ${frame.best_bid.toFixed(2)} / 卖一 ${frame.best_ask.toFixed(2)}` : ""}` : "未加载可回放数据"}
-      </span>
-    </div>
-
-    <details class="card">
-      <summary style="cursor:pointer;font-weight:600;">高级 Recorder MCP 查询（K 线 / 成交强平 / 合约指标 / 124 公开接口）</summary>
-      <div class="grid-2" style="margin-top:10px;">
-        <div>
-          <div class="row-flex" style="margin-bottom:8px;">
-            <button class="btn" id="btn-mcp-klines">查询 K 线 (query_klines)</button>
-            <button class="btn" id="btn-mcp-trades">查询成交/强平</button>
-            <button class="btn" id="btn-mcp-derivs">合约指标（资金费率/OI）</button>
-          </div>
-          <div class="muted">离线模式下仅允许读取本地缓存；若需历史盘口重建请使用上方“重建历史盘口 (MCP)”按钮。</div>
-        </div>
-        <div>
-          <div class="row-flex" style="margin-bottom:6px;">
-            <select id="sel-endpoint" style="flex:1;">
-              ${eps.map((e) => `<option value="${esc(e.endpoint_id)}" ${state.selectedEndpointId === e.endpoint_id ? "selected" : ""}>${esc(e.endpoint_id)} (${esc(e.market)})</option>`).join("")}
-            </select>
-            <button class="btn" id="btn-call-endpoint" ${state.offline ? "disabled" : ""}>执行公开接口</button>
-          </div>
-          <textarea id="endpoint-params" rows="2" style="width:100%;">${esc(state.endpointParamsJson)}</textarea>
-        </div>
-      </div>
-    </details>
   `;
 }
 
-// ===========================================================================
-// Page 3: 当前研究与作业 (Research Workspace & Jobs)
-// ===========================================================================
-function renderResearchWorkspacePage(): string {
-  const ws = state.wsInsp;
-  if (!ws) return `<div class="card">尚未加载研究工作空间。</div>`;
-
-  const dsId = String(ws.datasets[0]?.dataset_id ?? "");
-  const expId = ws.active_experiment_id ?? String(ws.experiments[0]?.experiment_id ?? "");
-  const latestRun = ws.runs[0] as Record<string, unknown> | undefined;
-
-  return `
-    ${ws.legacy_index_warning ? `<div class="warn-bar">⚠ ${esc(ws.legacy_index_warning)}</div>` : ""}
-
-    <div class="card">
-      <h3>
-        当前研究流（按顺序推进：选择数据集 → 验证候选 → 运行回测）
-        <span class="row-flex">
-          ${ws.active_experiment_id ? `<span class="badge badge-ok">当前实验：${esc(ws.active_experiment_id)} (rev ${ws.active_revision})</span>` : `<span class="badge badge-warn">尚未设置当前实验</span>`}
-        </span>
-      </h3>
-      <div class="row-flex" style="margin-bottom:8px;">
-        <button class="btn btn-primary" id="btn-step1-register">① 注册/选择实验</button>
-        <button class="btn btn-primary" id="btn-step2-validate" ${!dsId || !expId ? "disabled" : ""}>② 验证候选（含正例对照）</button>
-        <button class="btn btn-primary" id="btn-step3-backtest" ${!dsId || !expId ? "disabled" : ""}>③ 运行 Nautilus 回测</button>
-        <button class="btn" id="btn-res-export-feat" ${!dsId ? "disabled" : ""}>导出因果特征</button>
-        <button class="btn" id="btn-res-train" ${!dsId || !expId ? "disabled" : ""}>Purged Walk-Forward 训练</button>
-      </div>
-      <div class="muted">
-        当前默认数据集：<code>${esc(dsId || "无（请先在“行情回放”冻结选区）")}</code> · 乐观锁版本：<code>expected_revision = ${ws.active_revision}</code>
-      </div>
+function renderDownloadDialogBody(): void {
+  const host = document.getElementById("download-dialog-content");
+  if (!host) return;
+  const pv = state.dlPreview;
+  host.innerHTML = `
+    <div class="card-head">
+      <h2 id="download-dialog-title">同窗下载与智能补齐</h2>
+      <span class="tag ${state.offline ? "warn" : "ok"}">${state.offline ? "离线模式（0 网络请求）" : "在线模式"}</span>
     </div>
-
-    <div class="grid-3">
-      <div class="card">
-        <h3>实验列表与谱系 (${ws.experiments_count})</h3>
-        <div class="scroll-table">
-          <table>
-            <thead><tr><th>实验 ID</th><th>候选策略</th><th>操作</th></tr></thead>
-            <tbody>
-              ${
-                ws.experiments
-                  .map((e) => {
-                    const id = String(e.experiment_id ?? "");
-                    const active = id === ws.active_experiment_id;
-                    return `<tr>
-                      <td>${esc(id)} ${active ? `<span class="badge badge-ok">当前</span>` : ""}</td>
-                      <td>${esc(e.candidate_name ?? e.candidate_id ?? "—")}</td>
-                      <td><button class="btn btn-select-exp" data-exp-id="${esc(id)}">设为当前</button></td>
-                    </tr>`;
-                  })
-                  .join("") || `<tr><td colspan="3">暂无已注册实验</td></tr>`
-              }
-            </tbody>
-          </table>
-        </div>
+    <div class="dialog-body">
+      <div class="row" role="group" aria-label="下载模式">
+        <button id="btn-dl-mode-manual" class="sm" aria-pressed="${state.downloadMode === "manual"}">手动选择时间窗</button>
+        <button id="btn-dl-mode-smart" class="sm" aria-pressed="${state.downloadMode === "smart_backfill"}">智能补齐到现在</button>
       </div>
 
-      <div class="card">
-        <h3>已冻结数据集 (${ws.datasets_count}) 与最近验证状态</h3>
-        <div class="scroll-table" style="margin-bottom:10px;max-height:150px;">
-          <table>
-            <thead><tr><th>数据集 ID</th><th>市场</th><th>时钟策略</th><th>事件数</th></tr></thead>
-            <tbody>
-              ${
-                ws.datasets
-                  .map(
-                    (ds) => `<tr>
-                      <td>${esc(ds.dataset_id)}</td>
-                      <td>${esc(ds.market ?? "—")}</td>
-                      <td>${esc(ds.clock_policy ?? "—")}</td>
-                      <td>${esc(ds.event_count ?? "—")}</td>
-                    </tr>`,
-                  )
-                  .join("") || `<tr><td colspan="4">暂无已冻结数据集</td></tr>`
-              }
-            </tbody>
-          </table>
-        </div>
+      <div class="field-grid">
+        <label class="field">市场（规范 Recorder 枚举）
+          <select id="dl-market">
+            <option value="usdm" ${state.dlMarket === "usdm" ? "selected" : ""}>USD-M 永续 (usdm)</option>
+            <option value="spot" ${state.dlMarket === "spot" ? "selected" : ""}>现货 (spot)</option>
+          </select>
+        </label>
+        <label class="field">交易对
+          <input id="dl-symbol" type="text" value="${esc(state.dlSymbol)}" maxlength="24" />
+        </label>
+      </div>
+
+      <fieldset class="stream-group">
+        <legend>数据流（多选）</legend>
+        <label><input type="checkbox" class="dl-stream-chk" value="agg_trade" ${state.dlStreams.has("agg_trade") ? "checked" : ""} /> 聚合成交 (agg_trade)</label>
+        <label><input type="checkbox" class="dl-stream-chk" value="book_ticker" ${state.dlStreams.has("book_ticker") ? "checked" : ""} /> 盘口 BBO (book_ticker)</label>
+        <label><input type="checkbox" class="dl-stream-chk" value="diff_depth" ${state.dlStreams.has("diff_depth") ? "checked" : ""} /> L2 深度（自动附带快照基线）</label>
         ${
-          latestRun
-            ? `<div class="notice-bar">
-                最近运行：<code>${esc(latestRun.run_id)}</code> · 状态 ${statusBadge(String(latestRun.status ?? "OK"))}
-                ${latestRun.provenance_warning ? ` · <span class="badge badge-warn">${esc(latestRun.provenance_warning)}</span>` : ""}
-              </div>`
-            : `<div class="muted">尚未执行回测运行。</div>`
+          state.dlMarket === "usdm"
+            ? `<label><input type="checkbox" class="dl-stream-chk" value="liquidation" ${state.dlStreams.has("liquidation") ? "checked" : ""} /> 强平 (liquidation)</label>`
+            : ""
         }
+      </fieldset>
+
+      <div class="field-grid">
+        <label class="field">起点 UTC
+          <input id="dl-start-utc" type="datetime-local" value="${esc(state.dlStartUtc)}" />
+        </label>
+        <label class="field">终点 UTC ${state.downloadMode === "smart_backfill" ? "（智能补齐自动锁定至当前水位）" : ""}
+          <input id="dl-end-utc" type="datetime-local" value="${esc(state.dlEndUtc)}" ${state.downloadMode === "smart_backfill" ? "disabled" : ""} />
+        </label>
       </div>
 
-      <div class="card">
-        <h3>后台作业 (${ws.jobs_count} · 中断 ${ws.interrupted_jobs_count})</h3>
-        <div class="row-flex" style="margin-bottom:6px;">
-          <button class="btn" id="btn-jobs-refresh">刷新作业状态</button>
-        </div>
-        <div class="scroll-table">
-          <table>
-            <thead><tr><th>作业 ID</th><th>类型</th><th>状态</th><th>操作</th></tr></thead>
-            <tbody>
-              ${
-                ws.jobs
-                  .map((j) => {
-                    const jid = String(j.job_id ?? "");
-                    const st = String(j.status ?? "");
-                    return `<tr>
-                      <td>${esc(jid.slice(0, 14))}</td>
-                      <td>${esc(j.kind ?? "—")}</td>
-                      <td>${statusBadge(st)}</td>
-                      <td>${st === "RUNNING" ? `<button class="btn btn-danger btn-cancel-job" data-job-id="${esc(jid)}">取消</button>` : "—"}</td>
-                    </tr>`;
-                  })
-                  .join("") || `<tr><td colspan="4">暂无后台作业</td></tr>`
-              }
-            </tbody>
-          </table>
-        </div>
-      </div>
+      <div class="sub">目标目录：<span class="mono">${esc(state.dataRoot)}</span></div>
+
+      ${
+        pv
+          ? pv.error
+            ? `<div class="feedback-bar err">${esc(pv.error)}</div>`
+            : `<div class="note-box">
+                 <div><b>计划摘要 (${esc(pv.plan_digest)})</b></div>
+                 <div style="margin-top:4px;">${esc(pv.summary_text)}</div>
+               </div>
+               <details>
+                 <summary class="sub" style="cursor:pointer;">查看将提交的规范 MCP 请求参数</summary>
+                 <pre class="json-box" style="margin-top:6px;">${esc(JSON.stringify(pv.request_arguments, null, 2))}</pre>
+               </details>`
+          : `<div class="sub">请先点击“计算补齐并预览”，核对目标时间窗、数据流与预计下载量后再提交。</div>`
+      }
+    </div>
+    <div class="dialog-foot">
+      <button id="btn-dl-close" title="仅收起弹窗，不影响后台正在运行的任务">收起</button>
+      <button id="btn-dl-preview">计算补齐并预览</button>
+      <button id="btn-dl-submit" class="primary" ${!pv || Boolean(pv.error) || state.offline ? "disabled" : ""} title="${state.offline ? "离线模式下禁止联网下载" : "按同一计划摘要提交下载任务"}">${isTauriRuntime() ? "提交下载任务" : "保存请求 JSON"}</button>
     </div>
   `;
+
+  document.getElementById("btn-dl-mode-manual")?.addEventListener("click", () => {
+    state.downloadMode = "manual";
+    state.dlPreview = null;
+    renderDownloadDialogBody();
+  });
+  document.getElementById("btn-dl-mode-smart")?.addEventListener("click", () => {
+    state.downloadMode = "smart_backfill";
+    state.dlPreview = null;
+    renderDownloadDialogBody();
+  });
+  document.getElementById("dl-market")?.addEventListener("change", (ev) => {
+    state.dlMarket = (ev.target as HTMLSelectElement).value === "spot" ? "spot" : "usdm";
+    if (state.dlMarket === "spot") state.dlStreams.delete("liquidation");
+    state.dlPreview = null;
+    renderDownloadDialogBody();
+  });
+  document.getElementById("dl-symbol")?.addEventListener("input", (ev) => {
+    state.dlSymbol = (ev.target as HTMLInputElement).value.toUpperCase();
+    state.dlPreview = null;
+  });
+  document.querySelectorAll<HTMLInputElement>(".dl-stream-chk").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      if (chk.checked) state.dlStreams.add(chk.value);
+      else state.dlStreams.delete(chk.value);
+      state.dlPreview = null;
+    });
+  });
+  document.getElementById("dl-start-utc")?.addEventListener("change", (ev) => {
+    state.dlStartUtc = (ev.target as HTMLInputElement).value;
+    state.dlPreview = null;
+  });
+  document.getElementById("dl-end-utc")?.addEventListener("change", (ev) => {
+    state.dlEndUtc = (ev.target as HTMLInputElement).value;
+    state.dlPreview = null;
+  });
+  document.getElementById("btn-dl-close")?.addEventListener("click", closeDownloadModal);
+  document.getElementById("btn-dl-preview")?.addEventListener("click", () => void computeDownloadPreview());
+  document.getElementById("btn-dl-submit")?.addEventListener("click", () => void submitDownloadPlan());
 }
 
-// ===========================================================================
-// Page 4: 历史与对比 (History & Runs Comparison — ZERO benchmark buttons here!)
-// ===========================================================================
-function renderHistoryComparePage(): string {
-  const ws = state.wsInsp;
-  if (!ws) return `<div class="card">尚未加载研究历史。</div>`;
+function renderTasksDialogBody(): void {
+  const host = document.getElementById("tasks-dialog-content");
+  if (!host) return;
 
-  const runs = ws.runs;
-  const sel = runs.find((r) => String(r.run_id) === state.selectedRunId) ?? runs[0];
-  const metrics = (sel?.metrics as Record<string, unknown> | undefined) ?? {};
-  const valuation = (sel?.valuation as Record<string, unknown> | undefined) ?? {};
-  const tradeCount = Number(metrics.trade_count ?? sel?.trade_count ?? 0);
-  const coverageOk = metrics.coverage_ok !== false && String(sel?.status ?? "OK") !== "INSUFFICIENT_COVERAGE";
-  const tradeSemanticBadge =
-    tradeCount === 0
-      ? coverageOk
-        ? statusBadge("HEALTHY_ZERO_TRADE")
-        : statusBadge("INSUFFICIENT_COVERAGE")
-      : `<span class="badge badge-info">成交 ${tradeCount} 笔</span>`;
-
-  const sensStatus = String((sel?.sensitivity as Record<string, unknown> | undefined)?.status ?? "NOT_EVALUATED");
-
-  return `
-    <div class="grid-2">
-      <div class="card">
-        <h3>历史回测列表 (${runs.length})</h3>
-        <div class="scroll-table">
-          <table>
-            <thead><tr><th>运行 ID</th><th>状态</th><th>版本标注</th><th>操作</th></tr></thead>
-            <tbody>
-              ${
-                runs
-                  .map((r) => {
-                    const rid = String(r.run_id ?? "");
-                    return `<tr>
-                      <td>${esc(rid)}</td>
-                      <td>${statusBadge(String(r.status ?? "OK"))}</td>
-                      <td>${r.provenance_warning ? `<span class="badge badge-warn">${esc(r.provenance_warning)}</span>` : `<span class="badge badge-ok">v2 核验</span>`}</td>
-                      <td>
-                        <button class="btn btn-pick-run" data-run-id="${esc(rid)}">查看</button>
-                      </td>
-                    </tr>`;
-                  })
-                  .join("") || `<tr><td colspan="4">暂无回测运行记录</td></tr>`
-              }
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="card">
-        <h3>
-          运行详情与估值拆解
-          <span class="row-flex">
-            ${tradeSemanticBadge}
-            <span class="badge badge-warn">敏感性：${esc(zhStatus(sensStatus))}</span>
-          </span>
-        </h3>
-        ${
-          sel
-            ? `<div class="grid-2" style="margin-bottom:8px;">
-                <div class="kpi-box"><div class="kpi-label">毛权益 / 净权益</div><div class="kpi-val">${esc(metrics.gross_equity ?? "—")} / ${esc(metrics.net_equity ?? "—")}</div></div>
-                <div class="kpi-box"><div class="kpi-label">已实现 / 未实现盈亏</div><div class="kpi-val">${esc(metrics.realized_pnl ?? "—")} / ${esc(metrics.unrealized_pnl ?? "—")}</div></div>
-                <div class="kpi-box"><div class="kpi-label">手续费 / 资金费</div><div class="kpi-val">${esc(metrics.fees_paid ?? "—")} / ${esc(metrics.funding_paid ?? "—")}</div></div>
-                <div class="kpi-box"><div class="kpi-label">估值来源 / 缺口</div><div class="kpi-val" style="font-size:12px;">${esc(valuation.valuation_source ?? metrics.valuation_source ?? "—")} · 缺口 ${esc(valuation.valuation_gap_count ?? 0)}</div></div>
+  const localHtml = state.tasks.length
+    ? state.tasks
+        .map((t) => {
+          const isActive = ["queued", "running", "cancel_requested"].includes(t.state);
+          const pctAttr = t.total && t.total > 0 ? `value="${t.completed}" max="${t.total}"` : "";
+          const elapsedS = ((t.updated_at_ms - t.started_at_ms) / 1000).toFixed(1);
+          return `
+            <div class="task-item">
+              <div class="row" style="justify-content:space-between;">
+                <b>${esc(t.operation)}</b>
+                <span class="tag ${t.state === "completed" ? "ok" : t.state === "failed" ? "err" : isActive ? "warn" : "neutral"}">${esc(zhStatus(t.state))}</span>
               </div>
-              <div class="row-flex">
-                <button class="btn" id="btn-read-artifact" data-run-id="${esc(sel.run_id)}">分页查看产物 (read_artifact)</button>
-              </div>`
-            : `<div class="muted">请选择一条历史回测记录查看详情。</div>`
-        }
-      </div>
-    </div>
+              <div class="sub mono">${esc(t.scope)} · 阶段：${esc(t.stage)} · ${t.completed}${t.total !== null ? `/${t.total}` : ""} ${esc(t.unit)} · ${elapsedS}s</div>
+              <progress ${pctAttr}></progress>
+              ${t.error ? `<div class="down" style="font-size:12px;">${esc(t.error)}</div>` : ""}
+              <div class="row">
+                ${
+                  isActive && t.cancel_capability !== "none"
+                    ? `<button class="sm danger btn-cancel-local-task" data-task-id="${esc(t.id)}">${t.state === "cancel_requested" ? "正在停止…" : "取消任务"}</button>`
+                    : ""
+                }
+                ${
+                  t.state === "completed"
+                    ? `<button class="sm primary btn-open-in-market" data-task-id="${esc(t.id)}">在行情中打开</button>`
+                    : ""
+                }
+              </div>
+            </div>
+          `;
+        })
+        .join("")
+    : `<div class="sub">当前暂无本地后台导入/扫描任务。</div>`;
 
-    <div class="card">
-      <h3>两次运行对比（先看配置差异，再看四级结果差异）</h3>
-      <div class="row-flex" style="margin-bottom:8px;">
-        <select id="cmp-run-a">
-          <option value="">选择基准运行 A</option>
-          ${runs.map((r) => `<option value="${esc(r.run_id)}" ${state.compareRunIds[0] === String(r.run_id) ? "selected" : ""}>${esc(r.run_id)}</option>`).join("")}
-        </select>
-        <select id="cmp-run-b">
-          <option value="">选择对比运行 B</option>
-          ${runs.map((r) => `<option value="${esc(r.run_id)}" ${state.compareRunIds[1] === String(r.run_id) ? "selected" : ""}>${esc(r.run_id)}</option>`).join("")}
-        </select>
-        <button class="btn btn-primary" id="btn-compare-runs" ${!state.compareRunIds[0] || !state.compareRunIds[1] ? "disabled" : ""}>执行四级对比 (compare_runs)</button>
-      </div>
-      ${state.compareOutput ? `<div class="json-box">${esc(JSON.stringify(state.compareOutput, null, 2))}</div>` : `<div class="muted">选择两条运行记录后点击对比；输出将优先展示配置差异，再展示四级指标差异。</div>`}
-      ${state.artifactPage ? `<div class="json-box" style="margin-top:8px;">${esc(JSON.stringify(state.artifactPage, null, 2))}</div>` : ""}
+  const remoteHtml = state.remoteRecorderJobs.length
+    ? state.remoteRecorderJobs
+        .map((j) => {
+          const jid = String(j.job_id ?? j.id ?? "");
+          const st = String(j.status ?? j.state ?? "unknown");
+          const canCancel = !["completed", "succeeded", "failed", "canceled"].includes(st.toLowerCase());
+          return `
+            <div class="task-item">
+              <div class="row" style="justify-content:space-between;">
+                <b class="mono">Recorder Job · ${esc(jid)}</b>
+                <span class="tag">${esc(zhStatus(st))}</span>
+              </div>
+              <div class="sub mono">已完成对象 ${esc(j.completed_items ?? 0)}/${esc(j.total_items ?? "?")} · 已校验字节 ${formatBytes(Number(j.completed_bytes ?? 0))}</div>
+              ${canCancel ? `<div><button class="sm danger btn-cancel-rec-job" data-job-id="${esc(jid)}">取消下载任务</button></div>` : ""}
+            </div>
+          `;
+        })
+        .join("")
+    : `<div class="sub">暂无 Recorder 远端下载任务记录。</div>`;
+
+  host.innerHTML = `
+    <div class="card-head">
+      <h2 id="tasks-dialog-title">后台任务中心</h2>
+      <button id="btn-refresh-tasks-modal" class="sm">刷新状态</button>
+    </div>
+    <div class="dialog-body" role="status" aria-live="polite">
+      <div class="sub"><b>本地索引与目录任务</b></div>
+      ${localHtml}
+      <div class="sub" style="margin-top:8px;"><b>Recorder 下载任务 (Go JobCoordinator)</b></div>
+      ${remoteHtml}
+    </div>
+    <div class="dialog-foot">
+      <button id="btn-tasks-close" title="仅收起任务窗口，不会终止正在运行的任务">收起</button>
     </div>
   `;
+
+  document.getElementById("btn-tasks-close")?.addEventListener("click", closeTasksModal);
+  document.getElementById("btn-refresh-tasks-modal")?.addEventListener("click", () => {
+    void pollTasksOnce();
+    void refreshRemoteRecorderJobs();
+  });
+  document.querySelectorAll<HTMLButtonElement>(".btn-cancel-local-task").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const tid = btn.dataset.taskId;
+      if (!tid) return;
+      await cancelBackgroundTask(tid);
+      await pollTasksOnce();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>(".btn-open-in-market").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      closeTasksModal();
+      state.page = "market_overview";
+      await loadFullMarketData();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>(".btn-cancel-rec-job").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const jid = btn.dataset.jobId;
+      if (!jid) return;
+      await runMcpTool("recorder", "manage_local_cache", { action: "cancel", job_id: jid, offline: state.offline }, false);
+      await refreshRemoteRecorderJobs();
+    });
+  });
 }
 
-// ===========================================================================
-// Modals: Capabilities, Isolated Benchmark Tool, Toolchain Diagnostics
-// ===========================================================================
-function renderModals(): string {
-  let html = "";
-
-  if (state.showBenchModal) {
-    html += `
-      <div class="modal-backdrop" id="modal-bench">
-        <div class="modal-card">
-          <h3 style="display:flex;justify-content:space-between;align-items:center;">
-            工具 · 独立性能测试（workbench-bench 隔离模式）
-            <button class="btn" id="btn-close-bench">关闭</button>
-          </h3>
-          <div class="notice-bar" style="margin-bottom:10px;">
-            严格隔离保证：所有基准临时数据库与报告仅写入 <code>${esc(state.cfg?.benchmarks_dir ?? "<OS Cache>/BinanceResearchWorkbench/benchmarks")}</code>，
-            <strong>绝不写入</strong>行情数据目录或研究工作空间，不污染任何业务记录。合成基准均显式标注 <code>SYNTHETIC_BENCHMARK</code>，并先做语义真值校验再算性能。
-          </div>
-          <div class="scroll-table" style="max-height:260px;margin-bottom:10px;">
-            <table>
-              <thead><tr><th>套件 ID</th><th>数据来源</th><th>说明</th><th>操作</th></tr></thead>
-              <tbody>
-                ${state.benchSuites
-                  .map(
-                    (s) => `<tr>
-                      <td>${esc(s.id)}</td>
-                      <td><span class="badge ${s.data_origin === "REAL_FILE_READONLY" ? "badge-ok" : "badge-warn"}">${esc(s.data_origin)}</span></td>
-                      <td style="font-family:inherit;">${esc(s.description)}<br/><code class="muted">${esc(s.command_hint)}</code></td>
-                      <td>
-                        ${
-                          s.runner === "workbench-bench"
-                            ? `<button class="btn btn-run-bench" data-suite="${esc(s.id)}" ${state.benchRunning ? "disabled" : ""}>${state.benchRunning ? "运行中…" : "隔离运行"}</button>`
-                            : `<span class="muted">命令行执行</span>`
-                        }
-                      </td>
-                    </tr>`,
-                  )
-                  .join("")}
-              </tbody>
-            </table>
-          </div>
-          ${
-            state.benchReport
-              ? `<div class="card">
-                  <h4>最近独立基准报告：${esc(state.benchReport.suite)} <span>${statusBadge(state.benchReport.semantic_verified && state.benchReport.within_budget ? "PASSED" : "FAILED")}</span></h4>
-                  <div class="muted" style="margin-bottom:6px;">
-                    隔离目录：<code>${esc(state.benchReport.isolation_dir)}</code> · 语义校验：<strong>${state.benchReport.semantic_verified ? "全部通过" : "失败"}</strong> ·
-                    冷构建：<strong>${state.benchReport.cold_build_ms.toFixed(1)}ms</strong> · p50：${state.benchReport.query_stats.p50_ms.toFixed(2)}ms · p95 (${esc(state.benchReport.query_stats.percentile_method)})：<strong>${state.benchReport.query_stats.p95_ms.toFixed(2)}ms</strong>
-                  </div>
-                  <div class="json-box">${esc(JSON.stringify(state.benchReport, null, 2))}</div>
-                </div>`
-              : ""
-          }
-        </div>
-      </div>`;
+function mountChartsIfVisible(fitContent = false): void {
+  const mainEl = document.getElementById("lwc-main");
+  const flowEl = document.getElementById("lwc-flow");
+  if (mainEl) {
+    chartCtrl.mount(mainEl, flowEl, state.themeResolved, (hover) => {
+      state.hoverInfo = hover;
+      const leg = document.getElementById("chart-legend");
+      if (leg) leg.innerHTML = renderLegendHtml();
+    });
+    chartCtrl.updateData({
+      trackMode: state.trackMode,
+      bars: state.klineData?.bars ?? [],
+      quotes: state.quoteData?.points ?? [],
+      l2Frames: state.l2Data?.frames ?? [],
+      comparePoints: state.compareData?.points ?? [],
+      showVwap: state.showVwap,
+      fitContent,
+    });
   }
 
-  if (state.showDiagModal) {
-    html += `
-      <div class="modal-backdrop" id="modal-diag">
-        <div class="modal-card">
-          <h3 style="display:flex;justify-content:space-between;align-items:center;">
-            工具 · 运行时与工具链诊断
-            <button class="btn" id="btn-close-diag">关闭</button>
-          </h3>
-          ${
-            state.diagReport
-              ? `<table>
-                  <thead><tr><th>组件</th><th>状态</th><th>解析路径</th><th>来源</th><th>详情与修复建议</th></tr></thead>
-                  <tbody>
-                    ${state.diagReport.items
-                      .map(
-                        (it) => `<tr>
-                          <td>${esc(it.name)}</td>
-                          <td>${statusBadge(it.ok ? "OK" : "BLOCKED")}</td>
-                          <td>${esc(it.resolved_path)}</td>
-                          <td>${esc(it.resolved_from)}</td>
-                          <td style="font-family:inherit;">${esc(it.detail)}${it.remediation ? `<br/><span style="color:#fde68a;">建议：${esc(it.remediation)}</span>` : ""}</td>
-                        </tr>`,
-                      )
-                      .join("")}
-                  </tbody>
-                </table>`
-              : `<div class="muted">正在检测工具链…</div>`
-          }
-        </div>
-      </div>`;
+  const scatterCanvas = document.getElementById("big-trades-canvas") as HTMLCanvasElement | null;
+  if (scatterCanvas) {
+    renderBigTradesScatter(
+      scatterCanvas,
+      state.analyticsData?.big_trades ?? [],
+      state.themeResolved,
+      state.timezone,
+    );
   }
-
-  if (state.showCapModal) {
-    const tools = state.caps?.tools ?? [];
-    html += `
-      <div class="modal-backdrop" id="modal-cap">
-        <div class="modal-card">
-          <h3 style="display:flex;justify-content:space-between;align-items:center;">
-            MCP 能力对齐清单（Recorder ${state.caps?.recorder_tools_count ?? 7} + Research ${state.caps?.research_tools_count ?? 16} = ${state.caps?.total_tools_aligned ?? 23} 工具）
-            <button class="btn" id="btn-close-cap">关闭</button>
-          </h3>
-          <div class="scroll-table" style="max-height:65vh;">
-            <table>
-              <thead><tr><th>服务</th><th>工具名</th><th>页面</th><th>子动作</th><th>界面入口</th></tr></thead>
-              <tbody>
-                ${tools
-                  .map(
-                    (t) => `<tr>
-                      <td>${esc(t.server)}</td>
-                      <td>${esc(t.tool)}</td>
-                      <td>${esc(ZH.pages[t.page] ?? t.page)}</td>
-                      <td>${esc(t.sub_actions.join(", "))}</td>
-                      <td style="font-family:inherit;">${esc(t.ui_entrypoint)}</td>
-                    </tr>`,
-                  )
-                  .join("")}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>`;
-  }
-
-  return html;
 }
 
-function render(): void {
-  const app = document.getElementById("app");
-  if (!app) return;
-
-  const pageBody =
-    state.page === "data_catalog"
-      ? renderDataCatalogPage()
-      : state.page === "market_replay"
-        ? renderMarketReplayPage()
-        : state.page === "research_workspace"
-          ? renderResearchWorkspacePage()
-          : renderHistoryComparePage();
-
-  const fbClass =
-    state.actionFeedback?.level === "err"
-      ? "feedback-err"
-      : state.actionFeedback?.level === "warn"
-        ? "feedback-warn"
-        : "feedback-ok";
-
-  app.innerHTML = `
+function ensureAppShellMounted(): void {
+  const root = document.getElementById("app");
+  if (!root || document.getElementById("page-root")) return;
+  root.innerHTML = `
     <div class="app-shell">
       <header class="topbar">
-        <span class="brand">${esc(ZH.appTitle)}</span>
-        <input class="input" id="input-data-root" style="width:210px;" value="${esc(state.dataRoot)}" placeholder="本地行情目录 (binance-mcp-data)" aria-label="行情目录路径" />
-        <button class="btn" id="btn-pick-data">打开行情目录</button>
-        <input class="input" id="input-ws-root" style="width:210px;" value="${esc(state.workspaceRoot)}" placeholder="本地研究目录" aria-label="研究目录路径" />
-        <button class="btn" id="btn-pick-ws">打开研究目录</button>
-        <button class="btn" id="btn-refresh">刷新目录</button>
-        <button class="btn" id="btn-offline-toggle" aria-pressed="${state.offline ? "true" : "false"}">
-          离线模式：${state.offline ? "开启" : "关闭"}
-        </button>
-        <button class="btn" id="btn-open-bench">工具 · 性能测试</button>
-        <button class="btn" id="btn-open-diag">工具链诊断</button>
-        <button class="btn" id="btn-open-cap">能力矩阵</button>
-        <input type="file" id="browser-file-input" multiple accept=".jsonl,.ndjson,.csv" style="display:none;" />
+        <div class="brand"><span class="brand-mark"></span>${esc(ZH.appTitle)}</div>
+        <div class="topbar-controls">
+          <button id="btn-offline-toggle" class="sm" aria-pressed="${state.offline}" title="离线模式下严禁发起任何在线 HTTP 请求">${state.offline ? "离线模式" : "在线模式"}</button>
+          <button id="btn-tz-toggle" class="sm" title="切换 UTC 与本地时间显示">${esc(state.timezone)}</button>
+          <label class="sub row" style="gap:4px;">外观
+            <select id="appearance-select" class="sm" aria-label="外观主题">
+              <option value="system" ${state.themePref === "system" ? "selected" : ""}>跟随系统</option>
+              <option value="light" ${state.themePref === "light" ? "selected" : ""}>浅色</option>
+              <option value="dark" ${state.themePref === "dark" ? "selected" : ""}>深色</option>
+            </select>
+          </label>
+          <button id="btn-open-tasks" class="sm" title="打开后台任务中心（查看进度或取消任务）">任务</button>
+          <button id="btn-open-download" class="sm primary" title="在同一窗口打开下载与智能补齐面板">下载数据</button>
+        </div>
       </header>
-
-      <nav class="nav-tabs" role="tablist" aria-label="主功能导航">
-        ${(["data_catalog", "market_replay", "research_workspace", "history_compare"] as PageId[])
-          .map(
-            (pid) => `
-            <button
-              class="nav-tab ${state.page === pid ? "active" : ""}"
-              role="tab"
-              aria-selected="${state.page === pid ? "true" : "false"}"
-              aria-current="${state.page === pid ? "page" : "false"}"
-              data-page="${pid}"
-            >${esc(ZH.pages[pid])}</button>`,
-          )
-          .join("")}
-      </nav>
-
-      <div class="status-strip">
-        <div class="status-pill" id="scan-status-banner">目录状态：${esc(state.scanStatus)}</div>
-        ${
-          state.actionFeedback
-            ? `<div class="status-pill ${fbClass}" id="action-feedback-banner" role="alert">操作反馈：${esc(state.actionFeedback.message)}</div>`
-            : ""
-        }
+      <div class="workspace-body">
+        <nav class="sidebar" role="tablist" aria-label="主导航">
+          ${(["market_overview", "market_replay", "research_workspace", "data_catalog", "history_compare"] as PageId[])
+            .map(
+              (pid) =>
+                `<button class="nav-btn" data-page="${pid}" role="tab" aria-selected="${state.page === pid}">${esc(ZH.pages[pid])}</button>`,
+            )
+            .join("")}
+          <div class="sidebar-footer">
+            <span class="sub">M-NT4.6 · 零合成数据</span>
+            <span class="sub mono">${esc(isTauriRuntime() ? "Tauri 桌面端" : "浏览器只读预览")}</span>
+          </div>
+        </nav>
+        <main id="page-root" class="main-pane"></main>
       </div>
-
-      <main class="workspace-body">
-        ${pageBody}
-        ${
-          state.lastMcpResult
-            ? `<details class="card"><summary style="cursor:pointer;font-weight:600;">最近一次 MCP 调用返回</summary><div class="json-box" style="margin-top:6px;">${esc(JSON.stringify(state.lastMcpResult, null, 2))}</div></details>`
-            : ""
-        }
-      </main>
     </div>
-    ${renderModals()}
+    <div id="modal-root">
+      <dialog id="download-dialog" class="wb-dialog" aria-labelledby="download-dialog-title">
+        <div id="download-dialog-content"></div>
+      </dialog>
+      <dialog id="tasks-dialog" class="wb-dialog" aria-labelledby="tasks-dialog-title">
+        <div id="tasks-dialog-content"></div>
+      </dialog>
+    </div>
   `;
 
-  bindEvents();
-  drawCanvasIfVisible();
-}
-
-function drawCanvasIfVisible(): void {
-  const canvas = document.getElementById("replay-canvas") as HTMLCanvasElement | null;
-  if (!canvas) return;
-  renderReplayCanvas(canvas, {
-    trackMode: state.trackMode,
-    quoteData: state.quoteData,
-    klineData: state.klineData,
-    compareData: state.compareData,
-    clockMode: state.clockMode,
-    timezone: state.timezone,
-    hoverXRatio: state.hoverXRatio,
-    playbackCutoffNs: currentCutoffNs(),
-  });
-}
-
-function bindEvents(): void {
-  // Navigation tabs
-  document.querySelectorAll<HTMLButtonElement>(".nav-tab").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const target = btn.dataset.page as PageId;
-      if (target && target !== state.page) {
-        stopPlayback();
-        state.page = target;
-        render();
-        if (target === "market_replay") {
-          void loadReplayData(state.timelineStepsNs.length > 0);
-        }
-      }
-    });
-  });
-
-  // Topbar controls
-  document.getElementById("btn-pick-data")?.addEventListener("click", async () => {
-    const picked = await pickFolderDialog("选择行情数据目录", state.dataRoot);
-    if (picked) {
-      state.dataRoot = picked;
-      bumpSessionAndClearStale();
-      await refreshAllDirectories();
-      if (state.page === "market_replay") await loadReplayData();
-    }
-  });
-  document.getElementById("btn-pick-ws")?.addEventListener("click", async () => {
-    const picked = await pickFolderDialog("选择研究工作空间目录", state.workspaceRoot);
-    if (picked) {
-      state.workspaceRoot = picked;
-      bumpSessionAndClearStale();
-      await refreshAllDirectories();
-    }
-  });
-  document.getElementById("btn-refresh")?.addEventListener("click", async () => {
-    const dInput = document.getElementById("input-data-root") as HTMLInputElement | null;
-    const wInput = document.getElementById("input-ws-root") as HTMLInputElement | null;
-    if (dInput && dInput.value !== state.dataRoot) {
-      state.dataRoot = dInput.value.trim();
-      bumpSessionAndClearStale();
-    }
-    if (wInput) state.workspaceRoot = wInput.value.trim();
-    await refreshAllDirectories();
-    if (state.page === "market_replay") await loadReplayData();
-  });
+  // Bind persistent topbar & nav listeners ONCE (never lost when page-root updates!)
   document.getElementById("btn-offline-toggle")?.addEventListener("click", () => {
     state.offline = !state.offline;
-    setActionFeedback("ok", state.offline ? "已开启离线模式（仅读取本地已校验数据）。" : "已关闭离线模式（允许调用在线公开接口）。");
-    render();
-  });
-
-  // Browser hidden real file picker
-  const browserFileInput = document.getElementById("browser-file-input") as HTMLInputElement | null;
-  browserFileInput?.addEventListener("change", async () => {
-    const fl = browserFileInput.files;
-    if (!fl || !fl.length) return;
-    try {
-      const summary = await importLocalBrowserFiles(fl, true);
-      bumpSessionAndClearStale();
-      if (summary.markets.length) state.market = summary.markets[0];
-      if (summary.symbols.length) state.symbol = summary.symbols[0];
-      setActionFeedback(
-        "ok",
-        `已导入真实文件：L2 ${summary.l2_frames_inserted} 帧 / 成交 ${summary.trades_inserted} 笔（去重 ${summary.trades_deduplicated}）/ 报价 ${summary.quotes_inserted} 条`,
-      );
-      await refreshAllDirectories();
-      state.page = "market_replay";
-      await loadReplayData();
-    } catch (err) {
-      setActionFeedback("err", `导入真实文件失败：${String(err)}`);
-      render();
+    const btn = document.getElementById("btn-offline-toggle");
+    if (btn) {
+      btn.setAttribute("aria-pressed", String(state.offline));
+      btn.textContent = state.offline ? "离线模式" : "在线模式";
     }
+    setFeedback("ok", state.offline ? "已切换至离线模式（严禁网络请求）。" : "已切换至在线模式（允许经确认的下载与估算）。");
+    if (state.downloadModalOpen) renderDownloadDialogBody();
+    renderPage();
   });
 
-  // Modals
-  document.getElementById("btn-open-cap")?.addEventListener("click", () => {
-    state.showCapModal = true;
-    render();
-  });
-  document.getElementById("btn-close-cap")?.addEventListener("click", () => {
-    state.showCapModal = false;
-    render();
-  });
-  document.getElementById("btn-open-bench")?.addEventListener("click", async () => {
-    state.showBenchModal = true;
-    state.benchSuites = await listBenchmarkSuites();
-    render();
-  });
-  document.getElementById("btn-close-bench")?.addEventListener("click", () => {
-    state.showBenchModal = false;
-    render();
-  });
-  document.getElementById("btn-open-diag")?.addEventListener("click", async () => {
-    state.showDiagModal = true;
-    render();
-    state.diagReport = await diagnoseToolchain(
-      state.cfg?.default_python_bin,
-      state.cfg?.default_recorder_bin,
-      state.cfg?.default_research_script,
-    );
-    render();
-  });
-  document.getElementById("btn-close-diag")?.addEventListener("click", () => {
-    state.showDiagModal = false;
-    render();
+  document.getElementById("btn-tz-toggle")?.addEventListener("click", () => {
+    state.timezone = state.timezone === "UTC" ? "Local" : "UTC";
+    const btn = document.getElementById("btn-tz-toggle");
+    if (btn) btn.textContent = state.timezone;
+    renderPage();
   });
 
-  document.querySelectorAll<HTMLButtonElement>(".btn-run-bench").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const suite = btn.dataset.suite;
-      if (!suite) return;
-      state.benchRunning = true;
-      render();
-      try {
-        state.benchReport = await runIsolatedBenchmark({ suite });
-        setActionFeedback("ok", `独立基准 ${suite} 完成（隔离目录，未触碰任何业务文件）`);
-      } catch (err) {
-        setActionFeedback("err", String(err));
-      } finally {
-        state.benchRunning = false;
-        render();
+  document.getElementById("appearance-select")?.addEventListener("change", (ev) => {
+    const pref = (ev.target as HTMLSelectElement).value as ThemePreference;
+    state.themePref = pref;
+    state.themeResolved = setThemePreference(pref);
+    chartCtrl.applyTheme(state.themeResolved);
+    mountChartsIfVisible(false);
+  });
+
+  document.getElementById("btn-open-download")?.addEventListener("click", () => openDownloadModal("btn-open-download"));
+  document.getElementById("btn-open-tasks")?.addEventListener("click", () => openTasksModal("btn-open-tasks"));
+
+  document.getElementById("download-dialog")?.addEventListener("cancel", (ev) => {
+    ev.preventDefault();
+    closeDownloadModal();
+  });
+  document.getElementById("tasks-dialog")?.addEventListener("cancel", (ev) => {
+    ev.preventDefault();
+    closeTasksModal();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>(".nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.page as PageId;
+      if (!target) return;
+      state.page = target;
+      if (target === "market_replay") {
+        state.viewMode = "causal_replay";
+        void refreshVisibleSnapshot(false);
+      } else if (target === "market_overview") {
+        void refreshVisibleSnapshot(false);
       }
+      document.querySelectorAll<HTMLButtonElement>(".nav-btn").forEach((b) => {
+        b.setAttribute("aria-selected", String(b.dataset.page === state.page));
+      });
+      renderPage(true);
     });
   });
 
-  // Page 1: Data Catalog handlers
-  document.getElementById("cap-filter-input")?.addEventListener("input", (ev) => {
-    state.capFilter = (ev.target as HTMLInputElement).value;
-    render();
-  });
-  document.getElementById("btn-pick-real-files")?.addEventListener("click", async () => {
-    if (!isTauriRuntime()) {
-      browserFileInput?.click();
-      return;
-    }
-    const picked = await pickFilesDialog("选择真实行情导出文件 (JSONL / CSV)", state.dataRoot);
-    if (!picked.length) return;
-    try {
-      const sum = await importRealFilesToIndex({
-        dataRoot: state.dataRoot,
-        revisionId: state.dataInsp?.revision_id ?? null,
-        filePaths: picked,
-        appendExisting: true,
-      });
-      bumpSessionAndClearStale();
-      if (sum.markets.length) state.market = sum.markets[0];
-      if (sum.symbols.length) state.symbol = sum.symbols[0];
-      setActionFeedback(
-        "ok",
-        `已导入 ${picked.length} 个文件到隔离 SQLite 索引（L2 ${sum.l2_frames_inserted} 帧，成交 ${sum.trades_inserted} 笔，耗时 ${sum.elapsed_ms.toFixed(0)}ms）`,
-      );
-      await refreshAllDirectories();
-      state.page = "market_replay";
-      await loadReplayData();
-    } catch (err) {
-      setActionFeedback("err", `导入失败：${String(err)}`);
-      render();
-    }
-  });
-  document.getElementById("btn-import-all-exported")?.addEventListener("click", async () => {
-    const files = state.dataInsp?.exported_files ?? [];
-    if (!files.length) return;
-    if (!isTauriRuntime()) {
-      browserFileInput?.click();
-      return;
-    }
-    try {
-      const sum = await importRealFilesToIndex({
-        dataRoot: state.dataRoot,
-        revisionId: state.dataInsp?.revision_id ?? null,
-        filePaths: files.map((f) => f.file_path),
-        appendExisting: false,
-      });
-      bumpSessionAndClearStale();
-      if (sum.markets.length) state.market = sum.markets[0];
-      if (sum.symbols.length) state.symbol = sum.symbols[0];
-      setActionFeedback("ok", `已构建真实索引：L2 ${sum.l2_frames_inserted} 帧 / 成交 ${sum.trades_inserted} 笔 / 报价 ${sum.quotes_inserted} 条`);
-      await refreshAllDirectories();
-      state.page = "market_replay";
-      await loadReplayData();
-    } catch (err) {
-      setActionFeedback("err", `构建真实索引失败：${String(err)}`);
-      render();
-    }
-  });
-  document.querySelectorAll<HTMLButtonElement>(".btn-import-one").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const idx = Number(btn.dataset.fileIdx ?? -1);
-      const file = state.dataInsp?.exported_files[idx];
-      if (!file) return;
-      try {
-        const sum = await importRealFilesToIndex({
-          dataRoot: state.dataRoot,
-          revisionId: state.dataInsp?.revision_id ?? null,
-          filePaths: [file.file_path],
-          appendExisting: true,
-        });
-        bumpSessionAndClearStale();
-        if (sum.markets.length) state.market = sum.markets[0];
-        if (sum.symbols.length) state.symbol = sum.symbols[0];
-        setActionFeedback("ok", `已导入 ${file.file_name}（L2 ${sum.l2_frames_inserted} / 成交 ${sum.trades_inserted}）`);
-        await refreshAllDirectories();
-        state.page = "market_replay";
-        await loadReplayData();
-      } catch (err) {
-        setActionFeedback("err", `导入失败：${String(err)}`);
-        render();
+  // Keyboard shortcuts (Space: play/pause, ArrowLeft/Right: step in replay)
+  window.addEventListener("keydown", (ev) => {
+    const tag = (ev.target as HTMLElement | null)?.tagName;
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+    if (state.downloadModalOpen || state.tasksModalOpen) return;
+    if (state.page !== "market_replay" && state.viewMode !== "causal_replay") return;
+    if (ev.code === "Space") {
+      ev.preventDefault();
+      if (state.isPlaying) {
+        stopPlayback();
+        renderPage();
+      } else {
+        startPlayback();
       }
-    });
+    } else if (ev.key === "ArrowLeft" && state.cursorIndex > 0) {
+      ev.preventDefault();
+      stopPlayback();
+      state.cursorIndex -= 1;
+      void refreshVisibleSnapshot(false);
+    } else if (ev.key === "ArrowRight" && state.cursorIndex < state.fullTimelineStepsNs.length - 1) {
+      ev.preventDefault();
+      stopPlayback();
+      state.cursorIndex += 1;
+      void refreshVisibleSnapshot(false);
+    }
+  });
+}
+
+function renderPage(fitContent = false): void {
+  ensureAppShellMounted();
+  const pageRoot = document.getElementById("page-root");
+  if (!pageRoot) return;
+
+  // Update active nav highlight
+  document.querySelectorAll<HTMLButtonElement>(".nav-btn").forEach((b) => {
+    b.setAttribute("aria-selected", String(b.dataset.page === state.page));
   });
 
-  // Recorder MCP actions (FIXED: manage_local_cache uses action="inspect", verify=true!)
-  document.getElementById("btn-rec-overview")?.addEventListener("click", () =>
-    void runTool("recorder", "query_market_overview", { market: state.market.toLowerCase(), symbol: state.symbol }),
-  );
-  document.getElementById("btn-rec-cache-inspect")?.addEventListener("click", () =>
-    void runTool("recorder", "manage_local_cache", { action: "inspect", verify: true }),
-  );
-  document.getElementById("btn-rec-cache-estimate")?.addEventListener("click", () =>
-    void runTool("recorder", "manage_local_cache", {
-      action: "estimate",
-      market: state.market.toLowerCase(),
-      symbols: [state.symbol],
-    }),
-  );
-  document.getElementById("btn-rec-prefetch")?.addEventListener("click", () =>
-    void runTool("recorder", "manage_local_cache", {
-      action: "prefetch",
-      market: state.market.toLowerCase(),
-      symbols: [state.symbol],
-    }),
-  );
-  document.getElementById("btn-rec-jobs")?.addEventListener("click", () =>
-    void runTool("recorder", "manage_local_cache", { action: "jobs" }),
-  );
-  document.getElementById("btn-res-inspect")?.addEventListener("click", () =>
-    void runTool("research", "inspect_datasets", {}),
-  );
+  const feedbackHtml = state.actionFeedback
+    ? `<div class="feedback-bar ${state.actionFeedback.level}" role="status" aria-live="polite">
+         <span>${esc(state.actionFeedback.message)}</span>
+         <button id="btn-dismiss-feedback" class="sm">关闭提示</button>
+       </div>`
+    : "";
 
-  // Page 2: Market Replay handlers
+  let bodyHtml = "";
+  if (state.page === "market_overview" || state.page === "market_replay") {
+    bodyHtml = renderMarketPage();
+  } else if (state.page === "data_catalog") {
+    bodyHtml = renderCatalogPage();
+  } else if (state.page === "research_workspace") {
+    bodyHtml = renderResearchPage();
+  } else {
+    bodyHtml = renderHistoryPage();
+  }
+
+  // Dispose Lightweight Charts cleanly before replacing DOM host if host will be recreated
+  chartCtrl.dispose();
+  pageRoot.innerHTML = feedbackHtml + bodyHtml;
+  bindPageHandlers();
+  mountChartsIfVisible(fitContent);
+  updateTopbarTaskBadge();
+}
+
+function bindPageHandlers(): void {
+  document.getElementById("btn-dismiss-feedback")?.addEventListener("click", () => {
+    state.actionFeedback = null;
+    renderPage();
+  });
+
+  // Market & Replay controls
+  document.getElementById("btn-view-full")?.addEventListener("click", () => {
+    stopPlayback();
+    state.viewMode = "historical_full_window";
+    void refreshVisibleSnapshot(true);
+  });
+  document.getElementById("btn-view-causal")?.addEventListener("click", () => {
+    stopPlayback();
+    state.viewMode = "causal_replay";
+    void refreshVisibleSnapshot(false);
+  });
+  document.getElementById("btn-clock-toggle")?.addEventListener("click", () => {
+    state.clockMode = state.clockMode === "strategy_visible" ? "exchange_diagnostic" : "strategy_visible";
+    bumpSession();
+    setFeedback("ok", `已切换至 ${ZH.clock[state.clockMode]}`);
+    void loadFullMarketData();
+  });
+  document.getElementById("chk-vwap")?.addEventListener("change", (ev) => {
+    state.showVwap = (ev.target as HTMLInputElement).checked;
+    mountChartsIfVisible(false);
+  });
   document.getElementById("sel-market")?.addEventListener("change", (ev) => {
     state.market = (ev.target as HTMLSelectElement).value;
-    bumpSessionAndClearStale();
-    void loadReplayData();
+    bumpSession();
+    void loadFullMarketData();
   });
   document.getElementById("sel-symbol")?.addEventListener("change", (ev) => {
     state.symbol = (ev.target as HTMLSelectElement).value;
-    bumpSessionAndClearStale();
-    void loadReplayData();
+    bumpSession();
+    void loadFullMarketData();
   });
   document.getElementById("sel-compare")?.addEventListener("change", (ev) => {
     state.compareSymbol = (ev.target as HTMLSelectElement).value;
-    void loadReplayData(true);
+    void refreshVisibleSnapshot(false);
   });
+  document.getElementById("sel-large-threshold")?.addEventListener("change", (ev) => {
+    state.largeThresholdUsdt = Number((ev.target as HTMLSelectElement).value) || 100_000;
+    void refreshVisibleSnapshot(false);
+  });
+  document.getElementById("sel-liq-filter")?.addEventListener("change", (ev) => {
+    state.liqSymbolFilter = (ev.target as HTMLSelectElement).value;
+    void refreshVisibleSnapshot(false);
+  });
+
   document.querySelectorAll<HTMLButtonElement>(".track-mode-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const m = btn.dataset.trackMode as ReplayTrackMode;
       if (m && m !== state.trackMode) {
         stopPlayback();
         state.trackMode = m;
-        rebuildTimelineSteps();
-        void refreshRecentTradesAtCursor(state.sessionVersion).then(() => render());
-        render();
+        void loadFullMarketData();
       }
     });
   });
-  document.getElementById("btn-clock-toggle")?.addEventListener("click", () => {
-    state.clockMode = state.clockMode === "strategy_visible" ? "exchange_diagnostic" : "strategy_visible";
-    bumpSessionAndClearStale();
-    setActionFeedback("ok", `已切换至${ZH.clock[state.clockMode]}，正在按新时钟重新查询…`);
-    void loadReplayData();
-  });
-  document.getElementById("btn-tz-toggle")?.addEventListener("click", () => {
-    state.timezone = state.timezone === "UTC" ? "Local" : "UTC";
-    render();
+
+  document.getElementById("btn-jump-l2-window")?.addEventListener("click", () => {
+    stopPlayback();
+    state.trackMode = "l2_orderbook";
+    state.viewMode = "causal_replay";
+    state.page = "market_replay";
+    void loadFullMarketData();
   });
 
-  // FIXED: query_orderbook explicitly passes mode="reconstruct", start_utc_ns, end_utc_ns, revision_id!
-  document.getElementById("btn-query-orderbook-reconstruct")?.addEventListener("click", () => {
-    const startNs = state.timelineStepsNs[0] ?? undefined;
-    const endNs = currentCutoffNs() ?? state.timelineStepsNs[state.timelineStepsNs.length - 1] ?? undefined;
-    const args: Record<string, unknown> = {
-      mode: "reconstruct",
-      market: state.market === "USD_M" ? "um_perpetual" : state.market.toLowerCase(),
-      symbol: state.symbol,
-      top_k: 10,
-    };
-    if (startNs) args.start_utc_ns = startNs;
-    if (endNs) args.end_utc_ns = endNs;
-    if (state.dataInsp?.revision_id) args.revision_id = state.dataInsp.revision_id;
-    void runTool("recorder", "query_orderbook", args);
+  // File import (browser input + Tauri native background import task)
+  document.getElementById("browser-file-input")?.addEventListener("change", async (ev) => {
+    const input = ev.target as HTMLInputElement;
+    if (!input.files || !input.files.length) return;
+    const files = Array.from(input.files);
+    if (isTauriRuntime()) {
+      // Fallback if user used HTML input inside Tauri
+      const sum = await importLocalBrowserFiles(files, false);
+      setFeedback("ok", `已读取 ${files.length} 个文件（成交 ${sum.trades_inserted} / L2 ${sum.l2_frames_inserted}）`);
+      await loadFullMarketData();
+    } else {
+      startBrowserImportTask(files, false, async (sum, err) => {
+        if (err || !sum) {
+          setFeedback("err", `导入未完成：${err ?? "未知错误"}`);
+          renderPage();
+          return;
+        }
+        bumpSession();
+        if (sum.markets.length) state.market = sum.markets.find((m) => m !== "UNKNOWN") ?? sum.markets[0];
+        if (sum.symbols.length) state.symbol = sum.symbols.find((s) => s !== "UNKNOWN") ?? sum.symbols[0];
+        setFeedback(
+          "ok",
+          `导入完成：成交 ${sum.trades_inserted}（去重 ${sum.trades_deduplicated}）· L2 ${sum.l2_frames_inserted} · 强平 ${sum.liquidations_inserted ?? 0} · 报价 ${sum.quotes_inserted}`,
+        );
+        await refreshAllDirectories();
+        await loadFullMarketData();
+      });
+      ensureTaskPolling();
+    }
   });
 
-  document.getElementById("btn-open-freeze-confirm")?.addEventListener("click", () => {
-    state.freezeConfirmOpen = true;
-    render();
-  });
-  document.getElementById("btn-cancel-freeze")?.addEventListener("click", () => {
-    state.freezeConfirmOpen = false;
-    render();
-  });
-  document.getElementById("btn-confirm-freeze")?.addEventListener("click", async () => {
-    state.freezeConfirmOpen = false;
-    const startNs = state.timelineStepsNs[0];
-    const endNs = currentCutoffNs();
-    const args: Record<string, unknown> = {
-      market: state.market === "SPOT" ? "SPOT" : "USD_M_PERPETUAL",
-      symbols: [state.symbol],
-      streams: state.trackMode === "trade_klines" ? ["agg_trade"] : ["book_ticker", "diff_depth"],
-      clock_policy: state.clockMode === "strategy_visible" ? "recorder_receive_utc_ns" : "exchange_event_utc_ns",
-    };
-    if (startNs) args.start_utc_ns = startNs;
-    if (endNs) args.end_utc_ns = endNs;
-    if (state.dataInsp?.revision_id) args.revision_id = state.dataInsp.revision_id;
-    await runTool("research", "freeze_dataset", args);
+  document.getElementById("btn-pick-import-files")?.addEventListener("click", async () => {
+    if (!isTauriRuntime()) {
+      document.getElementById("browser-file-input")?.click();
+      return;
+    }
+    const paths = await pickFilesDialog("选择真实 Recorder 导出的 JSONL / CSV 行情文件", state.dataRoot);
+    if (!paths.length) return;
+    const task = await startImportTask({
+      dataRoot: state.dataRoot,
+      revisionId: state.dataInsp?.revision_id ?? null,
+      filePaths: paths,
+      appendExisting: true,
+    });
+    setFeedback("ok", `已提交后台导入任务 ${task.id}（可在任务中心查看进度或取消）`);
+    ensureTaskPolling();
+    await pollTasksOnce();
+    openTasksModal("btn-open-tasks");
   });
 
-  // Playback transport controls
+  // Replay transport handlers
   document.getElementById("btn-play-toggle")?.addEventListener("click", () => {
     if (state.isPlaying) {
       stopPlayback();
-      render();
+      renderPage();
     } else {
       startPlayback();
     }
   });
   document.getElementById("btn-step-prev")?.addEventListener("click", () => {
     stopPlayback();
+    state.viewMode = "causal_replay";
     if (state.cursorIndex > 0) {
       state.cursorIndex -= 1;
-      void refreshRecentTradesAtCursor(state.sessionVersion).then(() => render());
-      render();
+      void refreshVisibleSnapshot(false);
     }
   });
   document.getElementById("btn-step-next")?.addEventListener("click", () => {
     stopPlayback();
-    if (state.cursorIndex < state.timelineStepsNs.length - 1) {
+    state.viewMode = "causal_replay";
+    if (state.cursorIndex < state.fullTimelineStepsNs.length - 1) {
       state.cursorIndex += 1;
-      void refreshRecentTradesAtCursor(state.sessionVersion).then(() => render());
-      render();
+      void refreshVisibleSnapshot(false);
     }
+  });
+  document.getElementById("sel-play-mode")?.addEventListener("change", (ev) => {
+    state.playbackMode = (ev.target as HTMLSelectElement).value === "market_time" ? "market_time" : "event_step";
   });
   document.getElementById("sel-speed")?.addEventListener("change", (ev) => {
     state.speedMultiplier = Number((ev.target as HTMLSelectElement).value) || 1;
-    if (state.isPlaying) {
-      stopPlayback();
-      startPlayback();
-    } else {
-      render();
-    }
   });
   document.getElementById("replay-slider")?.addEventListener("input", (ev) => {
     stopPlayback();
+    state.viewMode = "causal_replay";
     state.cursorIndex = Number((ev.target as HTMLInputElement).value) || 0;
-    void refreshRecentTradesAtCursor(state.sessionVersion).then(() => render());
-    render();
+    void refreshVisibleSnapshot(false);
   });
-  document.getElementById("btn-next-gap")?.addEventListener("click", jumpToNextGap);
+  document.getElementById("btn-next-gap")?.addEventListener("click", () => {
+    const gaps = state.quoteData?.gap_segments ?? [];
+    const cur = activeCutoffNs();
+    if (!gaps.length || !cur) {
+      setFeedback("warn", "当前窗口未检测到数据缺口。");
+      renderPage();
+      return;
+    }
+    const curBig = BigInt(cur);
+    const nextGap = gaps.find(([gs]) => BigInt(gs) > curBig);
+    if (!nextGap) {
+      setFeedback("warn", "当前游标之后没有更多缺口。");
+      renderPage();
+      return;
+    }
+    const idx = state.fullTimelineStepsNs.findIndex((s) => BigInt(s) >= BigInt(nextGap[0]));
+    if (idx >= 0) {
+      stopPlayback();
+      state.viewMode = "causal_replay";
+      state.cursorIndex = idx;
+      void refreshVisibleSnapshot(false);
+    }
+  });
 
-  // Depth row click details
+  // L2 depth click detail
   document.querySelectorAll<HTMLElement>(".depth-row").forEach((row) => {
     row.addEventListener("click", () => {
       const side = row.dataset.depthSide as "ask" | "bid";
@@ -1662,188 +2088,239 @@ function bindEvents(): void {
       const qty = Number(row.dataset.qty ?? 0);
       const cumQty = Number(row.dataset.cum ?? 0);
       state.selectedDepthRow = { side, level, price, qty, cumQty, notional: price * qty };
-      render();
+      renderPage(false);
     });
   });
 
-  // Canvas hover crosshair
-  const canvas = document.getElementById("replay-canvas") as HTMLCanvasElement | null;
-  if (canvas) {
-    canvas.addEventListener("mousemove", (ev) => {
-      const rect = canvas.getBoundingClientRect();
-      const padL = 74;
-      const padR = 54;
-      const ratio = (ev.clientX - rect.left - padL) / Math.max(1, rect.width - padL - padR);
-      state.hoverXRatio = Math.max(0, Math.min(1, ratio));
-      drawCanvasIfVisible();
-    });
-    canvas.addEventListener("mouseleave", () => {
-      state.hoverXRatio = null;
-      drawCanvasIfVisible();
-    });
-  }
+  // FIXED Recorder query_orderbook: uses canonical market ("spot"|"usdm"), depth_levels (NOT top_k!), explicit offline!
+  document.getElementById("btn-query-orderbook-reconstruct")?.addEventListener("click", () => {
+    const recMkt = toRecorderMarket(state.market);
+    if (!recMkt) {
+      setFeedback("err", `不支持的市场类型 '${state.market}'：Recorder query_orderbook 仅支持 spot / usdm。`);
+      renderPage();
+      return;
+    }
+    const startNs = state.fullTimelineStepsNs[0] ?? undefined;
+    const endNs = activeCutoffNs() ?? state.fullTimelineStepsNs[state.fullTimelineStepsNs.length - 1] ?? undefined;
+    const args: Record<string, unknown> = {
+      mode: "reconstruct",
+      market: recMkt,
+      symbol: state.symbol,
+      depth_levels: 10,
+      offline: state.offline,
+    };
+    if (startNs) args.start_utc_ns = startNs;
+    if (endNs) args.end_utc_ns = endNs;
+    if (state.dataInsp?.revision_id) args.revision_id = state.dataInsp.revision_id;
+    void runMcpTool("recorder", "query_orderbook", args);
+  });
 
-  // Advanced Recorder MCP buttons
-  document.getElementById("btn-mcp-klines")?.addEventListener("click", () =>
-    void runTool("recorder", "query_klines", {
-      market: state.market === "USD_M" ? "um_perpetual" : state.market.toLowerCase(),
-      symbol: state.symbol,
-      interval: "1m",
-    }),
-  );
-  document.getElementById("btn-mcp-trades")?.addEventListener("click", () =>
-    void runTool("recorder", "query_trades_and_liquidations", {
-      market: state.market === "USD_M" ? "um_perpetual" : state.market.toLowerCase(),
-      symbol: state.symbol,
-    }),
-  );
-  document.getElementById("btn-mcp-derivs")?.addEventListener("click", () =>
-    void runTool("recorder", "query_derivatives_metrics", {
-      market: "um_perpetual",
-      symbol: state.symbol,
-    }),
-  );
-  document.getElementById("sel-endpoint")?.addEventListener("change", (ev) => {
-    state.selectedEndpointId = (ev.target as HTMLSelectElement).value;
+  // FIXED Research freeze_dataset: explicit market mapping (blocks COIN_M/UNKNOWN), separates [start, end) and as_of_utc_ns!
+  document.getElementById("btn-open-freeze-confirm")?.addEventListener("click", () => {
+    state.freezeConfirmOpen = true;
+    renderPage();
   });
-  document.getElementById("endpoint-params")?.addEventListener("input", (ev) => {
-    state.endpointParamsJson = (ev.target as HTMLTextAreaElement).value;
+  document.getElementById("btn-cancel-freeze")?.addEventListener("click", () => {
+    state.freezeConfirmOpen = false;
+    renderPage();
   });
-  document.getElementById("btn-call-endpoint")?.addEventListener("click", () => {
-    try {
-      const parsed = JSON.parse(state.endpointParamsJson || "{}") as Record<string, unknown>;
-      void runTool("recorder", "query_public_endpoint", {
-        endpoint_id: state.selectedEndpointId,
-        params: parsed,
+  document.getElementById("btn-confirm-freeze")?.addEventListener("click", async () => {
+    state.freezeConfirmOpen = false;
+    const resMkt = toResearchMarket(state.market);
+    if (!resMkt) {
+      setFeedback("err", `无法冻结：研究服务暂不支持市场 '${state.market}'（仅支持 SPOT / USD_M_PERPETUAL）。`);
+      renderPage();
+      return;
+    }
+    if (!state.symbol || state.symbol === "UNKNOWN") {
+      setFeedback("err", "无法冻结：当前数据缺少明确标的归属（UNKNOWN）。");
+      renderPage();
+      return;
+    }
+    const startNs = state.fullTimelineStepsNs[0];
+    const asOfNs = activeCutoffNs() ?? state.fullTimelineStepsNs[state.fullTimelineStepsNs.length - 1];
+    if (!startNs || !asOfNs) {
+      setFeedback("err", "无法冻结：当前未选中有效时间窗口。");
+      renderPage();
+      return;
+    }
+    const startBig = BigInt(startNs);
+    const asOfBig = BigInt(asOfNs);
+    const endExclusiveBig = asOfBig >= startBig ? asOfBig + 1n : startBig + 1n;
+    const args: Record<string, unknown> = {
+      market: resMkt,
+      symbols: [state.symbol],
+      streams: state.trackMode === "trade_klines" ? ["agg_trade"] : ["book_ticker", "diff_depth"],
+      clock_policy: state.clockMode === "strategy_visible" ? "recorder_receive_utc_ns" : "exchange_event_utc_ns",
+      start_utc_ns: startBig.toString(),
+      end_utc_ns: endExclusiveBig.toString(),
+      as_of_utc_ns: asOfBig.toString(),
+    };
+    if (state.dataInsp?.revision_id) args.revision_id = state.dataInsp.revision_id;
+    await runMcpTool("research", "freeze_dataset", args);
+  });
+
+  // Catalog page handlers
+  document.getElementById("btn-pick-data-root")?.addEventListener("click", async () => {
+    const chosen = await pickFolderDialog("选择本地行情数据目录", state.dataRoot);
+    if (!chosen) return;
+    state.dataRoot = chosen;
+    await mcpDisconnect("recorder");
+    bumpSession();
+    await refreshAllDirectories();
+    await loadFullMarketData();
+  });
+  document.getElementById("btn-pick-ws-root")?.addEventListener("click", async () => {
+    const chosen = await pickFolderDialog("选择研究工作区目录", state.workspaceRoot);
+    if (!chosen) return;
+    state.workspaceRoot = chosen;
+    await mcpDisconnect("research");
+    await refreshAllDirectories();
+  });
+  document.getElementById("btn-rescan-dirs")?.addEventListener("click", () => void refreshAllDirectories());
+  document.getElementById("btn-run-diag")?.addEventListener("click", async () => {
+    state.diag = await diagnoseToolchain();
+    setFeedback(state.diag.ok ? "ok" : "warn", state.diag.ok ? "本地工具链自检通过。" : "部分工具链待配置，请查看详情。");
+    state.lastMcpResult = state.diag as unknown as Record<string, unknown>;
+    renderPage();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>(".btn-import-one").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const idx = Number(btn.dataset.fileIdx ?? -1);
+      const file = state.dataInsp?.exported_files[idx];
+      if (!file) return;
+      const task = await startImportTask({
+        dataRoot: state.dataRoot,
+        revisionId: state.dataInsp?.revision_id ?? null,
+        filePaths: [file.file_path],
+        appendExisting: true,
       });
+      setFeedback("ok", `已提交后台导入任务 ${task.id}：${file.file_name}`);
+      ensureTaskPolling();
+      await pollTasksOnce();
+      openTasksModal("btn-open-tasks");
+    });
+  });
+
+  document.getElementById("btn-rec-overview")?.addEventListener("click", () => {
+    const recMkt = toRecorderMarket(state.market);
+    if (!recMkt) {
+      setFeedback("err", `Recorder 仅支持 spot / usdm，不支持 '${state.market}'。`);
+      renderPage();
+      return;
+    }
+    void runMcpTool("recorder", "query_market_overview", { market: recMkt, symbol: state.symbol, offline: state.offline });
+  });
+  document.getElementById("btn-rec-cache-inspect")?.addEventListener("click", () =>
+    void runMcpTool("recorder", "manage_local_cache", { action: "inspect", verify: true, offline: state.offline }),
+  );
+  document.getElementById("btn-rec-jobs")?.addEventListener("click", () => {
+    void refreshRemoteRecorderJobs().then(() => openTasksModal("btn-open-tasks"));
+  });
+
+  // Benchmark handlers
+  document.getElementById("sel-bench-suite")?.addEventListener("change", (ev) => {
+    state.benchSelectedSuite = (ev.target as HTMLSelectElement).value;
+  });
+  document.getElementById("btn-run-bench")?.addEventListener("click", async () => {
+    state.benchRunning = true;
+    renderPage();
+    try {
+      state.benchReport = await runIsolatedBenchmark({
+        suite: state.benchSelectedSuite,
+        readonlyInput: state.benchReadonlyInput || null,
+      });
+      setFeedback("ok", `独立 Benchmark 完成：${state.benchReport.suite}（语义校验=${state.benchReport.semantic_verified}）`);
     } catch (err) {
-      setActionFeedback("err", `公开接口 JSON 参数格式错误：${String(err)}`);
-      render();
+      setFeedback("err", `Benchmark 运行失败：${String(err)}`);
+    } finally {
+      state.benchRunning = false;
+      renderPage();
     }
   });
 
-  // Page 3: Research Workspace handlers
-  document.getElementById("btn-step1-register")?.addEventListener("click", () =>
-    void runTool("research", "register_experiment", {
-      hypothesis: `真实盘口失衡微结构验证 (${state.symbol})`,
+  // Research page handlers
+  document.getElementById("btn-res-inspect")?.addEventListener("click", () => void runMcpTool("research", "inspect_datasets", {}));
+  document.getElementById("btn-jobs-refresh")?.addEventListener("click", () => void runMcpTool("research", "list_jobs", {}));
+  document.getElementById("btn-step1-register")?.addEventListener("click", () => {
+    const resMkt = toResearchMarket(state.market);
+    if (!resMkt) {
+      setFeedback("err", `研究服务不支持市场 '${state.market}'。`);
+      renderPage();
+      return;
+    }
+    void runMcpTool("research", "register_experiment", {
+      hypothesis: `真实盘口微结构验证 (${state.symbol})`,
       candidate_name: "neutral_bbo_imbalance_v1",
-      market: state.market === "SPOT" ? "SPOT" : "USD_M_PERPETUAL",
+      market: resMkt,
       symbols: [state.symbol],
-    }),
-  );
-  document.querySelectorAll<HTMLButtonElement>(".btn-select-exp").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const expId = btn.dataset.expId;
-      if (!expId) return;
-      void runTool("research", "select_experiment", {
-        experiment_id: expId,
-        expected_revision: state.wsInsp?.active_revision ?? 0,
-      });
     });
-  });
-  document.getElementById("btn-step2-validate")?.addEventListener("click", () => {
-    const dsId = String(state.wsInsp?.datasets[0]?.dataset_id ?? "");
-    const expId = state.wsInsp?.active_experiment_id ?? String(state.wsInsp?.experiments[0]?.experiment_id ?? "");
-    void runTool("research", "validate_strategy", { dataset_id: dsId, experiment_id: expId });
-  });
-  document.getElementById("btn-step3-backtest")?.addEventListener("click", () => {
-    const dsId = String(state.wsInsp?.datasets[0]?.dataset_id ?? "");
-    const expId = state.wsInsp?.active_experiment_id ?? String(state.wsInsp?.experiments[0]?.experiment_id ?? "");
-    void runTool("research", "run_backtest", { dataset_id: dsId, experiment_id: expId });
   });
   document.getElementById("btn-res-export-feat")?.addEventListener("click", () => {
     const dsId = String(state.wsInsp?.datasets[0]?.dataset_id ?? "");
-    void runTool("research", "export_features", { dataset_id: dsId });
+    void runMcpTool("research", "export_features", { dataset_id: dsId });
   });
   document.getElementById("btn-res-train")?.addEventListener("click", () => {
     const dsId = String(state.wsInsp?.datasets[0]?.dataset_id ?? "");
     const expId = state.wsInsp?.active_experiment_id ?? String(state.wsInsp?.experiments[0]?.experiment_id ?? "");
-    void runTool("research", "train_model", { dataset_id: dsId, experiment_id: expId });
+    void runMcpTool("research", "train_model", { dataset_id: dsId, experiment_id: expId });
   });
-  document.getElementById("btn-jobs-refresh")?.addEventListener("click", () =>
-    void runTool("research", "list_jobs", {}),
-  );
-  document.querySelectorAll<HTMLButtonElement>(".btn-cancel-job").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const jid = btn.dataset.jobId;
-      if (jid) void runTool("research", "cancel_job", { job_id: jid });
-    });
+  document.getElementById("btn-step2-validate")?.addEventListener("click", () => {
+    const dsId = String(state.wsInsp?.datasets[0]?.dataset_id ?? "");
+    const expId = state.wsInsp?.active_experiment_id ?? String(state.wsInsp?.experiments[0]?.experiment_id ?? "");
+    void runMcpTool("research", "validate_strategy", { dataset_id: dsId, experiment_id: expId });
+  });
+  document.getElementById("btn-step3-backtest")?.addEventListener("click", () => {
+    const dsId = String(state.wsInsp?.datasets[0]?.dataset_id ?? "");
+    const expId = state.wsInsp?.active_experiment_id ?? String(state.wsInsp?.experiments[0]?.experiment_id ?? "");
+    void runMcpTool("research", "run_backtest", { dataset_id: dsId, experiment_id: expId, background: true });
   });
 
-  // Page 4: History & Compare handlers
-  document.querySelectorAll<HTMLButtonElement>(".btn-pick-run").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.selectedRunId = btn.dataset.runId ?? null;
-      render();
+  // History page handlers
+  document.querySelectorAll<HTMLButtonElement>(".btn-read-run").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const rid = btn.dataset.runId;
+      if (!rid) return;
+      const res = await runMcpTool("research", "read_artifact", { run_id: rid, kind: "fills", cursor: 0, limit: 50 }, false);
+      if (res) {
+        state.artifactPage = res;
+        renderPage();
+      }
     });
-  });
-  document.getElementById("btn-read-artifact")?.addEventListener("click", async (ev) => {
-    const rid = (ev.target as HTMLElement).dataset.runId;
-    if (!rid) return;
-    const res = await runTool("research", "read_artifact", { run_id: rid, cursor: 0, limit: 50 });
-    if (res) {
-      state.artifactPage = res;
-      render();
-    }
-  });
-  document.getElementById("cmp-run-a")?.addEventListener("change", (ev) => {
-    state.compareRunIds[0] = (ev.target as HTMLSelectElement).value;
-    render();
-  });
-  document.getElementById("cmp-run-b")?.addEventListener("change", (ev) => {
-    state.compareRunIds[1] = (ev.target as HTMLSelectElement).value;
-    render();
-  });
-  document.getElementById("btn-compare-runs")?.addEventListener("click", async () => {
-    const res = await runTool("research", "compare_runs", {
-      run_id_a: state.compareRunIds[0],
-      run_id_b: state.compareRunIds[1],
-    });
-    if (res) {
-      state.compareOutput = res;
-      render();
-    }
   });
 }
 
-// Global keyboard shortcuts for Market Replay (strictly ignored when focus is in input/select/textarea!)
-window.addEventListener("keydown", (ev) => {
-  if (state.page !== "market_replay") return;
-  const tag = (ev.target as HTMLElement | null)?.tagName?.toUpperCase() ?? "";
-  if (["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(tag)) return;
-  if (ev.code === "Space") {
-    ev.preventDefault();
-    if (state.isPlaying) {
-      stopPlayback();
-      render();
-    } else {
-      startPlayback();
-    }
-  } else if (ev.code === "ArrowLeft") {
-    ev.preventDefault();
-    stopPlayback();
-    if (state.cursorIndex > 0) {
-      state.cursorIndex -= 1;
-      void refreshRecentTradesAtCursor(state.sessionVersion).then(() => render());
-      render();
-    }
-  } else if (ev.code === "ArrowRight") {
-    ev.preventDefault();
-    stopPlayback();
-    if (state.cursorIndex < state.timelineStepsNs.length - 1) {
-      state.cursorIndex += 1;
-      void refreshRecentTradesAtCursor(state.sessionVersion).then(() => render());
-      render();
-    }
-  }
-});
-
 async function bootstrap(): Promise<void> {
-  state.cfg = await getInitialConfig();
-  state.caps = await getAlignedCapabilities();
-  state.dataRoot = state.cfg.default_data_root;
-  state.workspaceRoot = state.cfg.default_workspace_root;
+  onThemeChange((pref, resolved) => {
+    state.themePref = pref;
+    state.themeResolved = resolved;
+    const sel = document.getElementById("appearance-select") as HTMLSelectElement | null;
+    if (sel) sel.value = pref;
+    chartCtrl.applyTheme(resolved);
+    const scatterCanvas = document.getElementById("big-trades-canvas") as HTMLCanvasElement | null;
+    if (scatterCanvas) {
+      renderBigTradesScatter(scatterCanvas, state.analyticsData?.big_trades ?? [], resolved, state.timezone);
+    }
+  });
+
+  const [cfg, caps, suites] = await Promise.all([
+    getInitialConfig(),
+    getAlignedCapabilities(),
+    listBenchmarkSuites(),
+  ]);
+  state.cfg = cfg;
+  state.caps = caps;
+  state.benchSuites = suites;
+  state.dataRoot = cfg.default_data_root;
+  state.workspaceRoot = cfg.default_workspace_root;
+  if (caps.endpoints_catalog.length > 0) {
+    state.selectedEndpointId = caps.endpoints_catalog[0].endpoint_id;
+  }
+
+  renderPage();
   await refreshAllDirectories();
+  await loadFullMarketData();
 }
 
 void bootstrap();

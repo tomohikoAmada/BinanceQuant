@@ -190,22 +190,59 @@ pub fn sha256_file_streaming(path: &Path) -> Result<(String, u64, [u8; 4]), Stri
     Ok((hex::encode(hasher.finalize()), total, magic))
 }
 
-fn is_decodable_magic(path: &Path, magic: [u8; 4], bytes_len: u64) -> bool {
+/// Verify container/payload decodability all the way to EOF (NEVER trust 4-byte magic alone!).
+fn verify_decodable_to_eof(path: &Path, bytes_len: u64) -> Result<u64, String> {
     if bytes_len == 0 {
-        return false;
+        return Err("empty file".to_string());
     }
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().to_lowercase())
         .unwrap_or_default();
+    let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     if name.ends_with(".zst") {
-        // Zstandard frame magic: 0xFD2FB528 little-endian -> [0x28, 0xB5, 0x2F, 0xFD]
-        return magic == [0x28, 0xB5, 0x2F, 0xFD];
+        let mut dec = zstd::stream::read::Decoder::new(file)
+            .map_err(|e| format!("zstd header invalid: {e}"))?;
+        let mut sink = std::io::sink();
+        let decoded = std::io::copy(&mut dec, &mut sink)
+            .map_err(|e| format!("zstd truncated/corrupt before EOF: {e}"))?;
+        if decoded == 0 {
+            return Err("zstd decoded 0 bytes".to_string());
+        }
+        return Ok(decoded);
     }
     if name.ends_with(".gz") {
-        return magic[0] == 0x1F && magic[1] == 0x8B;
+        let mut dec = flate2::read::GzDecoder::new(file);
+        let mut sink = std::io::sink();
+        let decoded = std::io::copy(&mut dec, &mut sink)
+            .map_err(|e| format!("gzip truncated/corrupt before EOF: {e}"))?;
+        if decoded == 0 {
+            return Err("gzip decoded 0 bytes".to_string());
+        }
+        return Ok(decoded);
     }
-    true
+    if name.ends_with(".jsonl") || name.ends_with(".ndjson") || name.ends_with(".json") {
+        let reader = BufReader::new(file);
+        let mut valid_lines = 0u64;
+        for line_res in reader.lines() {
+            let line = line_res.map_err(|e| format!("read jsonl: {e}"))?;
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            serde_json::from_str::<serde_json::Value>(t)
+                .map_err(|e| format!("malformed json line: {e}"))?;
+            valid_lines += 1;
+            if valid_lines >= 16 {
+                break;
+            }
+        }
+        if valid_lines == 0 {
+            return Err("no json objects found".to_string());
+        }
+        return Ok(bytes_len);
+    }
+    Ok(bytes_len)
 }
 
 fn resolve_chunks_jsonl(recorder_root: &Path, part: &serde_json::Value) -> (Option<PathBuf>, String) {
@@ -583,19 +620,73 @@ pub fn inspect_data_root(root: &Path, offline: bool) -> Result<DataRootInspectio
         .and_then(|v| v.as_array())
         .unwrap_or(&empty_parts);
 
-    // Pre-scan which (market, symbol) have verified L2 baseline snapshots (`rest_observations` / `orderbook`)
+    // Track verified & EOF-decoded depth snapshot baselines (`orderbook` / `depth_snapshot` ONLY — NEVER `rest_observations`!).
     let mut markets = BTreeSet::new();
     let mut symbols = BTreeSet::new();
     let mut streams = BTreeSet::new();
     let mut seen_chunks = HashSet::new();
-    let mut baseline_symbols: HashSet<(String, String)> = HashSet::new();
+    let mut verified_baseline_symbols: HashSet<(String, String)> = HashSet::new();
 
+    // Pass 0: Identify genuinely verified + EOF-decoded depth snapshot baselines before evaluating diff_depth bridgeability.
     for part in parts {
         let p_mkt = part.get("market").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let p_sym = part.get("symbol").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let p_strm = part.get("stream").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        if matches!(p_strm.as_str(), "orderbook" | "rest_observations" | "depth_snapshot") && !p_sym.is_empty() {
-            baseline_symbols.insert((p_mkt, p_sym));
+        let expected_idx_sha = part
+            .pointer("/files/chunks_jsonl/sha256")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let (chunks_path_opt, _) = resolve_chunks_jsonl(&rec_dir, part);
+        if let Some(chunks_path) = chunks_path_opt {
+            if let Ok(idx_bytes) = fs::read(&chunks_path) {
+                let idx_ok = expected_idx_sha
+                    .as_ref()
+                    .map(|exp| exp == &sha256_hex(&idx_bytes))
+                    .unwrap_or(false);
+                if !idx_ok {
+                    continue;
+                }
+                for line in BufReader::new(idx_bytes.as_slice()).lines().map_while(Result::ok) {
+                    let Ok(row) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                        continue;
+                    };
+                    let row_strm = row.get("stream").and_then(|v| v.as_str()).unwrap_or(&p_strm);
+                    let has_explicit_depth_snap = matches!(row_strm, "orderbook" | "depth_snapshot")
+                        || row.get("has_depth_snapshot").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !has_explicit_depth_snap {
+                        continue;
+                    }
+                    let is_gap = row.get("gap").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let ready = row.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if is_gap || !ready {
+                        continue;
+                    }
+                    let sid = row.get("storage_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let rel = row.get("target_relative_path").and_then(|v| v.as_str()).unwrap_or("");
+                    let stored_sha = row.get("stored_sha256").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
+                    let stored_bytes = row.get("stored_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if sid.is_empty() || rel.is_empty() || stored_sha.is_empty() {
+                        continue;
+                    }
+                    let raw_cand = rec_dir.join("storage").join(sid).join(rel);
+                    if !raw_cand.is_file() {
+                        continue;
+                    }
+                    if let Ok((actual_sha, actual_len, _)) = sha256_file_streaming(&raw_cand) {
+                        if actual_sha == stored_sha
+                            && (stored_bytes == 0 || actual_len == stored_bytes)
+                            && verify_decodable_to_eof(&raw_cand, actual_len).is_ok()
+                        {
+                            let row_mkt = row.get("market").and_then(|v| v.as_str()).unwrap_or(&p_mkt).to_string();
+                            let row_sym = row.get("symbol").and_then(|v| v.as_str()).unwrap_or(&p_sym).to_string();
+                            if !row_sym.is_empty() {
+                                verified_baseline_symbols.insert((row_mkt, row_sym));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -728,11 +819,11 @@ pub fn inspect_data_root(root: &Path, offline: bool) -> Result<DataRootInspectio
                         (None, fs::metadata(&raw_cand).ok().map(|m| m.len()), false, false, "unknown_expected_digest")
                     } else {
                         match sha256_file_streaming(&raw_cand) {
-                            Ok((actual_sha, actual_len, magic)) => {
+                            Ok((actual_sha, actual_len, _magic)) => {
                                 let bytes_ok = stored_bytes == 0 || actual_len == stored_bytes;
                                 let sha_ok = actual_sha == stored_sha && bytes_ok;
                                 if sha_ok {
-                                    let dec = is_decodable_magic(&raw_cand, magic, actual_len);
+                                    let dec = verify_decodable_to_eof(&raw_cand, actual_len).is_ok();
                                     let st = if !dec {
                                         "verified_undecodable"
                                     } else if is_gap {
@@ -749,13 +840,15 @@ pub fn inspect_data_root(root: &Path, offline: bool) -> Result<DataRootInspectio
                         }
                     };
 
+                    let has_explicit_depth_snap = matches!(row_strm.as_str(), "orderbook" | "depth_snapshot")
+                        || row.get("has_depth_snapshot").and_then(|v| v.as_bool()).unwrap_or(false);
                     let book_bridgeable = verified
                         && decodable
                         && !is_gap
-                        && (matches!(row_strm.as_str(), "orderbook" | "depth_snapshot" | "rest_observations")
+                        && (has_explicit_depth_snap
                             || (row_strm == "diff_depth"
-                                && (baseline_symbols.contains(&(row_mkt.clone(), row_sym.clone()))
-                                    || baseline_symbols.contains(&(p_mkt.clone(), p_sym.clone())))));
+                                && (verified_baseline_symbols.contains(&(row_mkt.clone(), row_sym.clone()))
+                                    || verified_baseline_symbols.contains(&(p_mkt.clone(), p_sym.clone())))));
 
                     if raw_exists {
                         p_cached += 1;

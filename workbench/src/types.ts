@@ -1,7 +1,33 @@
-export type PageId = "data_catalog" | "market_replay" | "research_workspace" | "history_compare";
+export type PageId =
+  | "market_overview"
+  | "market_replay"
+  | "research_workspace"
+  | "data_catalog"
+  | "history_compare";
 export type ClockMode = "strategy_visible" | "exchange_diagnostic";
+export type ViewMode = "historical_full_window" | "causal_replay";
 export type TimezoneMode = "UTC" | "Local";
 export type ReplayTrackMode = "l2_orderbook" | "trade_klines" | "quote_mid";
+export type ThemePreference = "system" | "light" | "dark";
+export type ResolvedTheme = "light" | "dark";
+
+export function toRecorderMarket(raw: string): "spot" | "usdm" | null {
+  const s = (raw ?? "").trim().toLowerCase();
+  if (s === "spot") return "spot";
+  if (["usd_m", "usdm", "usd_m_perpetual", "um_perpetual", "futures_usdm", "um"].includes(s)) {
+    return "usdm";
+  }
+  return null;
+}
+
+export function toResearchMarket(raw: string): "SPOT" | "USD_M_PERPETUAL" | null {
+  const s = (raw ?? "").trim().toLowerCase();
+  if (s === "spot") return "SPOT";
+  if (["usd_m", "usdm", "usd_m_perpetual", "um_perpetual", "futures_usdm", "um"].includes(s)) {
+    return "USD_M_PERPETUAL";
+  }
+  return null;
+}
 
 export interface WorkbenchConfig {
   default_data_root: string;
@@ -159,9 +185,18 @@ export interface IndexImportSummary {
   schema_version: string;
   files_imported: string[];
   quotes_inserted: number;
+  quotes_deduplicated?: number;
   trades_inserted: number;
   trades_deduplicated: number;
   l2_frames_inserted: number;
+  l2_frames_deduplicated?: number;
+  liquidations_inserted?: number;
+  rows_read?: number;
+  rows_accepted?: number;
+  rows_rejected?: number;
+  conflicts_detected?: number;
+  first_error_line?: number | null;
+  first_error_detail?: string | null;
   markets: string[];
   symbols: string[];
   elapsed_ms: number;
@@ -212,8 +247,13 @@ export interface TradeKlineBar {
   volume: number;
   buy_volume: number;
   sell_volume: number;
+  buy_notional: number;
+  sell_notional: number;
+  vwap: number;
   trade_count: number;
   is_forming: boolean;
+  late_revision: boolean;
+  bar_status: string;
   health: number;
   source: string;
 }
@@ -234,6 +274,61 @@ export interface TradeKlinesResponse {
   query_ms: number;
   warning: string | null;
   bars: TradeKlineBar[];
+}
+
+export interface BigTradeRecord {
+  agg_trade_id: string;
+  ts_ns: string;
+  exch_ts_ns: string;
+  price: number;
+  qty: number;
+  notional_usdt: number;
+  buyer_is_maker: boolean;
+  source: string;
+}
+
+export interface TradeAnalyticsResponse {
+  status: string;
+  clock_mode: string;
+  market: string;
+  symbol: string;
+  visible_cutoff_ns: string | null;
+  total_trades: number;
+  total_volume: number;
+  total_buy_notional: number;
+  total_sell_notional: number;
+  net_taker_notional: number;
+  large_100k_count: number;
+  large_500k_count: number;
+  large_1m_count: number;
+  big_trades: BigTradeRecord[];
+  top_trades: BigTradeRecord[];
+}
+
+export interface LiquidationRecord {
+  market: string;
+  symbol: string;
+  ts_ns: string;
+  exch_ts_ns: string;
+  side: string;
+  price: number;
+  avg_price: number;
+  orig_qty: number;
+  filled_qty: number;
+  notional_usdt: number;
+  source: string;
+}
+
+export interface LiquidationsResponse {
+  status: string;
+  clock_mode: string;
+  market: string;
+  symbol: string | null;
+  visible_cutoff_ns: string | null;
+  total_observed: number;
+  total_notional_usdt: number;
+  symbols_observed: string[];
+  records: LiquidationRecord[];
 }
 
 export interface L2FrameRecord {
@@ -268,6 +363,22 @@ export interface L2FramesResponse {
   frames: L2FrameRecord[];
 }
 
+export interface L2AsOfResponse {
+  status: string;
+  clock_mode: string;
+  market: string;
+  symbol: string;
+  cursor_ts_ns: string;
+  max_age_ns: string;
+  age_ns: string | null;
+  stale: boolean;
+  frame: L2FrameRecord | null;
+  available_window_min_ns: string | null;
+  available_window_max_ns: string | null;
+  total_frames_for_symbol: number;
+  message: string | null;
+}
+
 export interface RecentTradeRecord {
   agg_trade_id: string;
   ts_ns: string;
@@ -285,6 +396,43 @@ export interface RecentTradesResponse {
   symbol: string;
   visible_cutoff_ns: string | null;
   trades: RecentTradeRecord[];
+}
+
+export interface BackgroundTaskSnapshot {
+  id: string;
+  provider: string;
+  provider_job_id: string | null;
+  operation: string;
+  scope: string;
+  sequence: number;
+  stage: string;
+  state: string;
+  completed: number;
+  total: number | null;
+  unit: string;
+  started_at_ms: number;
+  updated_at_ms: number;
+  error: string | null;
+  result_ref: Record<string, unknown> | null;
+  cancel_capability: string;
+}
+
+export interface DownloadPlanPreview {
+  mode: "manual" | "smart_backfill";
+  as_of_now_utc: string;
+  market: "spot" | "usdm";
+  symbol: string;
+  streams: string[];
+  include_baseline: boolean;
+  start_utc_ns: string;
+  end_utc_ns: string;
+  revision_id: string | null;
+  offline: boolean;
+  request_arguments: Record<string, unknown>;
+  estimate_response: Record<string, unknown> | null;
+  plan_digest: string;
+  summary_text: string;
+  error: string | null;
 }
 
 export interface SuiteCatalogEntry {
@@ -340,7 +488,7 @@ export interface AlignedToolEntry {
   tool: string;
   description: string;
   server: "recorder" | "research";
-  page: PageId;
+  page: PageId | string;
   ui_entrypoint: string;
   sub_actions: string[];
   execution_modes: string[];
@@ -382,7 +530,7 @@ export function formatNsTimestamp(nsStr: string | null | undefined, tz: Timezone
   try {
     const ns = BigInt(nsStr);
     const ms = Number(ns / 1_000_000n);
-    const subMs = Number((ns % 1_000_000n) / 1_000n); // microseconds
+    const subMs = Number((ns % 1_000_000n) / 1_000n);
     const d = new Date(ms);
     if (Number.isNaN(d.getTime())) return nsStr;
     if (tz === "UTC") {
@@ -422,4 +570,13 @@ export function formatBytes(bytes: number): string {
     i += 1;
   }
   return `${v.toFixed(i === 0 ? 0 : 2)} ${units[i]}`;
+}
+
+export function formatUsdt(v: number): string {
+  if (!Number.isFinite(v)) return "—";
+  const abs = Math.abs(v);
+  if (abs >= 1e9) return `${(v / 1e9).toFixed(2)}B USDT`;
+  if (abs >= 1e6) return `${(v / 1e6).toFixed(2)}M USDT`;
+  if (abs >= 1e4) return `${(v / 1e4).toFixed(2)}万 USDT`;
+  return `${v.toFixed(2)} USDT`;
 }

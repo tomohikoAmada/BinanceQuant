@@ -299,6 +299,12 @@ class ResearchWorkspaceStore:
         if row is None:
             raise KeyError(f"Unknown job_id: {job_id}")
         cur = dict(row)
+        # Terminal states are immutable: a late response MUST NOT overwrite succeeded/failed/canceled.
+        if cur["status"] in ("succeeded", "failed", "canceled"):
+            return self.get_job(job_id)
+        # Never mark a cancel-requested job as succeeded with partial artifacts.
+        if bool(cur.get("cancel_requested")) and status == "succeeded":
+            return self.mark_job_canceled(job_id, stage="canceled_before_commit")
         now = datetime.now(timezone.utc).isoformat()
         new_status = status if status is not None else cur["status"]
         new_stage = stage if stage is not None else cur["stage"]
@@ -318,7 +324,29 @@ class ResearchWorkspaceStore:
             """,
             (new_status, new_stage, new_in, new_proc, new_run, new_art, new_ec, new_em, now, job_id),
         )
-        updated = dict(self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone())
+        updated = self.get_job(job_id)
+        atomic_write_json(self.jobs_dir / job_id / "state.json", updated)
+        return updated
+
+    def is_cancel_requested(self, job_id: str) -> bool:
+        row = self._conn.execute("SELECT cancel_requested, status FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if row is None:
+            return False
+        return bool(row["cancel_requested"]) or row["status"] in ("cancel_requested", "canceled")
+
+    def mark_job_canceled(self, job_id: str, *, stage: str = "canceled_by_worker") -> dict[str, Any]:
+        row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown job_id: {job_id}")
+        cur = dict(row)
+        if cur["status"] in ("succeeded", "failed", "canceled"):
+            return self.get_job(job_id)
+        now = datetime.now(timezone.utc).isoformat()
+        self._conn.execute(
+            "UPDATE jobs SET cancel_requested = 1, status = 'canceled', stage = ?, updated_at_utc = ? WHERE job_id = ?",
+            (stage, now, job_id),
+        )
+        updated = self.get_job(job_id)
         atomic_write_json(self.jobs_dir / job_id / "state.json", updated)
         return updated
 
@@ -335,13 +363,20 @@ class ResearchWorkspaceStore:
         if row is None:
             raise KeyError(f"Unknown job_id: {job_id}")
         cur = dict(row)
-        if cur["status"] in ("succeeded", "failed"):
+        if cur["status"] in ("succeeded", "failed", "canceled"):
             return self.get_job(job_id)
         now = datetime.now(timezone.utc).isoformat()
-        self._conn.execute(
-            "UPDATE jobs SET cancel_requested = 1, status = 'canceled', stage = 'canceled_by_client', updated_at_utc = ? WHERE job_id = ?",
-            (now, job_id),
-        )
+        # Distinguish cancel_requested (active worker must confirm stop) vs queued (immediate cancel).
+        if cur["status"] == "running":
+            self._conn.execute(
+                "UPDATE jobs SET cancel_requested = 1, status = 'cancel_requested', stage = 'cancel_requested_by_client', updated_at_utc = ? WHERE job_id = ?",
+                (now, job_id),
+            )
+        else:
+            self._conn.execute(
+                "UPDATE jobs SET cancel_requested = 1, status = 'canceled', stage = 'canceled_before_start', updated_at_utc = ? WHERE job_id = ?",
+                (now, job_id),
+            )
         updated = self.get_job(job_id)
         atomic_write_json(self.jobs_dir / job_id / "state.json", updated)
         return updated

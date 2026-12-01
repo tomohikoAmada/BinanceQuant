@@ -15,11 +15,29 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio_util::sync::CancellationToken;
+
+static INDEX_WRITE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn acquire_index_write_lock(db_path: &Path) -> Arc<Mutex<()>> {
+    let canonical = db_path
+        .parent()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .map(|p| p.join(db_path.file_name().unwrap_or_default()))
+        .unwrap_or_else(|| db_path.to_path_buf());
+    let map_mutex = INDEX_WRITE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(canonical)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
 
 pub const INDEX_SCHEMA_VERSION: &str = "2";
 const ROLLUP_BUCKET_NS: i64 = 100_000_000; // 100ms
@@ -103,10 +121,91 @@ pub struct TradeKlineBar {
     pub volume: f64,
     pub buy_volume: f64,
     pub sell_volume: f64,
+    pub buy_notional: f64,
+    pub sell_notional: f64,
+    pub vwap: f64,
     pub trade_count: usize,
     pub is_forming: bool,
+    pub late_revision: bool,
+    pub bar_status: String,
     pub health: i64,
     pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiquidationRecord {
+    pub market: String,
+    pub symbol: String,
+    pub ts_ns: String,
+    pub exch_ts_ns: String,
+    pub side: String,
+    pub price: f64,
+    pub avg_price: f64,
+    pub orig_qty: f64,
+    pub filled_qty: f64,
+    pub notional_usdt: f64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiquidationsResponse {
+    pub status: String,
+    pub clock_mode: String,
+    pub market: String,
+    pub symbol: Option<String>,
+    pub visible_cutoff_ns: Option<String>,
+    pub total_observed: usize,
+    pub total_notional_usdt: f64,
+    pub symbols_observed: Vec<String>,
+    pub records: Vec<LiquidationRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BigTradeRecord {
+    pub agg_trade_id: String,
+    pub ts_ns: String,
+    pub exch_ts_ns: String,
+    pub price: f64,
+    pub qty: f64,
+    pub notional_usdt: f64,
+    pub buyer_is_maker: bool,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TradeAnalyticsResponse {
+    pub status: String,
+    pub clock_mode: String,
+    pub market: String,
+    pub symbol: String,
+    pub visible_cutoff_ns: Option<String>,
+    pub total_trades: usize,
+    pub total_volume: f64,
+    pub total_buy_notional: f64,
+    pub total_sell_notional: f64,
+    pub net_taker_notional: f64,
+    pub large_100k_count: usize,
+    pub large_500k_count: usize,
+    pub large_1m_count: usize,
+    pub big_trades: Vec<BigTradeRecord>,
+    pub top_trades: Vec<BigTradeRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct L2AsOfResponse {
+    pub status: String,
+    pub clock_mode: String,
+    pub market: String,
+    pub symbol: String,
+    pub cursor_ts_ns: String,
+    pub max_age_ns: String,
+    pub age_ns: Option<String>,
+    pub stale: bool,
+    pub frame: Option<L2FrameRecord>,
+    pub available_window_min_ns: Option<String>,
+    pub available_window_max_ns: Option<String>,
+    pub total_frames_for_symbol: usize,
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,9 +289,18 @@ pub struct IndexImportSummary {
     pub schema_version: String,
     pub files_imported: Vec<String>,
     pub quotes_inserted: usize,
+    pub quotes_deduplicated: usize,
     pub trades_inserted: usize,
     pub trades_deduplicated: usize,
     pub l2_frames_inserted: usize,
+    pub l2_frames_deduplicated: usize,
+    pub liquidations_inserted: usize,
+    pub rows_read: usize,
+    pub rows_accepted: usize,
+    pub rows_rejected: usize,
+    pub conflicts_detected: usize,
+    pub first_error_line: Option<usize>,
+    pub first_error_detail: Option<String>,
     pub markets: Vec<String>,
     pub symbols: Vec<String>,
     pub elapsed_ms: f64,
@@ -357,6 +465,34 @@ pub fn init_index_db(db_path: &Path) -> Result<Connection, String> {
             row_count INTEGER NOT NULL,
             sample_source TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS liquidation_events (
+            market TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            ts_ns INTEGER NOT NULL,
+            exch_ts_ns INTEGER NOT NULL,
+            side TEXT NOT NULL,
+            price REAL NOT NULL,
+            avg_price REAL NOT NULL,
+            orig_qty REAL NOT NULL,
+            filled_qty REAL NOT NULL,
+            notional_usdt REAL NOT NULL,
+            source TEXT NOT NULL,
+            source_file TEXT NOT NULL,
+            UNIQUE (market, symbol, ts_ns, side, price, orig_qty)
+        );
+        CREATE TABLE IF NOT EXISTS ingest_conflicts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_file TEXT NOT NULL,
+            stream TEXT NOT NULL,
+            event_key TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            existing_payload TEXT NOT NULL,
+            incoming_payload TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_quote_idempotent
+            ON quote_events (market, symbol, ts_ns, bid, ask);
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_l2_idempotent
+            ON orderbook_frames (market, symbol, ts_ns, update_id);
         CREATE INDEX IF NOT EXISTS idx_quote_mkt_sym_ts
             ON quote_events (market, symbol, ts_ns);
         CREATE INDEX IF NOT EXISTS idx_quote_mkt_sym_exch
@@ -369,6 +505,10 @@ pub fn init_index_db(db_path: &Path) -> Result<Connection, String> {
             ON orderbook_frames (market, symbol, ts_ns);
         CREATE INDEX IF NOT EXISTS idx_l2_mkt_sym_exch
             ON orderbook_frames (market, symbol, exch_ts_ns);
+        CREATE INDEX IF NOT EXISTS idx_liq_mkt_sym_ts
+            ON liquidation_events (market, symbol, ts_ns);
+        CREATE INDEX IF NOT EXISTS idx_liq_mkt_ts
+            ON liquidation_events (market, ts_ns);
         CREATE INDEX IF NOT EXISTS idx_qrollup_mkt_sym_clk_bkt
             ON quote_rollup_100ms (market, symbol, clock_mode, bucket_ns);
         ",
@@ -648,14 +788,35 @@ pub fn rebuild_quote_rollups(conn: &mut Connection) -> Result<(), String> {
 }
 
 /// Atomically builds a fresh v2 SQLite index from one or more real exported JSONL/CSV files
-/// (or frozen `bq_research` `events.jsonl`) using a staging database + atomic swap.
-/// If `append_existing` is true and the existing DB is a valid v2 index, copies it to staging first.
+/// (or frozen `bq_research` `events.jsonl`) using a single-writer lock, staging DB, idempotent
+/// deduplication, conflict logging, and safe non-wiping atomic swap.
 pub fn import_real_files_atomic(
     target_db_path: &Path,
     files: &[PathBuf],
     market_override: Option<&str>,
     symbol_override: Option<&str>,
     append_existing: bool,
+) -> Result<IndexImportSummary, String> {
+    import_real_files_cancellable(
+        target_db_path,
+        files,
+        market_override,
+        symbol_override,
+        append_existing,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn import_real_files_cancellable(
+    target_db_path: &Path,
+    files: &[PathBuf],
+    market_override: Option<&str>,
+    symbol_override: Option<&str>,
+    append_existing: bool,
+    cancel: Option<&CancellationToken>,
+    mut on_progress: Option<&mut dyn FnMut(usize, usize, &str)>,
 ) -> Result<IndexImportSummary, String> {
     let t0 = Instant::now();
     if files.is_empty() {
@@ -670,6 +831,13 @@ pub fn import_real_files_atomic(
         fs::create_dir_all(parent).map_err(|e| format!("create index parent dir: {e}"))?;
     }
 
+    // Enforce single writer per logical index file so concurrent appenders never clobber each other.
+    let write_lock = acquire_index_write_lock(target_db_path);
+    let _write_guard = write_lock
+        .lock()
+        .map_err(|_| "index write lock poisoned".to_string())?;
+
+    let existing_was_valid = matches!(check_index_schema(target_db_path)?, SchemaCheck::ValidV2);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -681,7 +849,7 @@ pub fn import_real_files_atomic(
     ));
 
     // If appending to an existing valid v2 DB, snapshot it into staging first so original remains untouched on error.
-    if append_existing && matches!(check_index_schema(target_db_path)?, SchemaCheck::ValidV2) {
+    if append_existing && existing_was_valid {
         let src_conn =
             Connection::open(target_db_path).map_err(|e| format!("open existing index: {e}"))?;
         let _ = src_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -690,492 +858,773 @@ pub fn import_real_files_atomic(
             .map_err(|e| format!("copy existing index to staging: {e}"))?;
     }
 
-    let build_result: Result<(usize, usize, usize, usize, Vec<String>, Vec<String>), String> =
-        (|| {
-            let mut conn = init_index_db(&staging_path)?;
-            conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA cache_size = -65536;")
-                .map_err(|e| format!("prep staging pragmas: {e}"))?;
+    struct ImportCounters {
+        quotes_inserted: usize,
+        quotes_deduplicated: usize,
+        trades_inserted: usize,
+        trades_deduplicated: usize,
+        l2_frames_inserted: usize,
+        l2_frames_deduplicated: usize,
+        liquidations_inserted: usize,
+        rows_read: usize,
+        rows_accepted: usize,
+        rows_rejected: usize,
+        conflicts_detected: usize,
+        first_error_line: Option<usize>,
+        first_error_detail: Option<String>,
+        markets: Vec<String>,
+        symbols: Vec<String>,
+    }
 
-            let mut quotes_inserted = 0usize;
-            let mut trades_inserted = 0usize;
-            let mut trades_deduplicated = 0usize;
-            let mut l2_frames_inserted = 0usize;
+    let build_result: Result<ImportCounters, String> = (|| {
+        let mut conn = init_index_db(&staging_path)?;
+        conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA cache_size = -65536;")
+            .map_err(|e| format!("prep staging pragmas: {e}"))?;
 
-            let tx = conn.transaction().map_err(|e| format!("begin import tx: {e}"))?;
-            {
-                let mut quote_stmt = tx
-                    .prepare_cached(
-                        "INSERT INTO quote_events
-                         (market, symbol, ts_ns, exch_ts_ns, bid, ask, mid, health, source, source_file)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                    )
-                    .map_err(|e| format!("prep quote insert: {e}"))?;
-                let mut trade_stmt = tx
-                    .prepare_cached(
-                        "INSERT OR IGNORE INTO trade_events
-                         (market, symbol, agg_trade_id, ts_ns, exch_ts_ns, price, qty, buyer_is_maker, health, source, source_file)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    )
-                    .map_err(|e| format!("prep trade insert: {e}"))?;
-                let mut l2_stmt = tx
-                    .prepare_cached(
-                        "INSERT INTO orderbook_frames
-                         (market, symbol, ts_ns, exch_ts_ns, update_id, best_bid, best_ask, mid, spread, imb5, imb10,
-                          bids_json, asks_json, health, source, source_chunk_id, source_file)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-                    )
-                    .map_err(|e| format!("prep l2 insert: {e}"))?;
+        let mut counters = ImportCounters {
+            quotes_inserted: 0,
+            quotes_deduplicated: 0,
+            trades_inserted: 0,
+            trades_deduplicated: 0,
+            l2_frames_inserted: 0,
+            l2_frames_deduplicated: 0,
+            liquidations_inserted: 0,
+            rows_read: 0,
+            rows_accepted: 0,
+            rows_rejected: 0,
+            conflicts_detected: 0,
+            first_error_line: None,
+            first_error_detail: None,
+            markets: vec![],
+            symbols: vec![],
+        };
 
-                for file_path in files {
-                    let ext = file_path
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let src_file_str = file_path.to_string_lossy().to_string();
-                    let fallback_mkt = market_override
-                        .map(normalize_market)
-                        .unwrap_or_else(|| infer_market_from_path(file_path));
-                    let fallback_sym = symbol_override
-                        .map(|s| s.trim().to_ascii_uppercase())
-                        .unwrap_or_else(|| "BTCUSDT".to_string());
+        let tx = conn.transaction().map_err(|e| format!("begin import tx: {e}"))?;
+        {
+            let mut quote_stmt = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO quote_events
+                     (market, symbol, ts_ns, exch_ts_ns, bid, ask, mid, health, source, source_file)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                )
+                .map_err(|e| format!("prep quote insert: {e}"))?;
+            let mut trade_stmt = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO trade_events
+                     (market, symbol, agg_trade_id, ts_ns, exch_ts_ns, price, qty, buyer_is_maker, health, source, source_file)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                )
+                .map_err(|e| format!("prep trade insert: {e}"))?;
+            let mut trade_lookup_stmt = tx
+                .prepare_cached(
+                    "SELECT price, qty FROM trade_events WHERE market = ?1 AND symbol = ?2 AND agg_trade_id = ?3",
+                )
+                .map_err(|e| format!("prep trade conflict lookup: {e}"))?;
+            let mut l2_stmt = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO orderbook_frames
+                     (market, symbol, ts_ns, exch_ts_ns, update_id, best_bid, best_ask, mid, spread, imb5, imb10,
+                      bids_json, asks_json, health, source, source_chunk_id, source_file)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                )
+                .map_err(|e| format!("prep l2 insert: {e}"))?;
+            let mut liq_stmt = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO liquidation_events
+                     (market, symbol, ts_ns, exch_ts_ns, side, price, avg_price, orig_qty, filled_qty, notional_usdt, source, source_file)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                )
+                .map_err(|e| format!("prep liquidation insert: {e}"))?;
+            let mut conflict_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO ingest_conflicts
+                     (source_file, stream, event_key, reason, existing_payload, incoming_payload)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(|e| format!("prep conflict insert: {e}"))?;
 
-                    let file = File::open(file_path)
-                        .map_err(|e| format!("open {}: {e}", file_path.display()))?;
-                    let reader = BufReader::new(file);
+            for (file_idx, file_path) in files.iter().enumerate() {
+                if let Some(tok) = cancel {
+                    if tok.is_cancelled() {
+                        return Err("CANCELED".to_string());
+                    }
+                }
+                if let Some(cb) = on_progress.as_deref_mut() {
+                    cb(file_idx, files.len(), &file_path.to_string_lossy());
+                }
+                let ext = file_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let src_file_str = file_path.to_string_lossy().to_string();
+                let fallback_mkt = market_override
+                    .map(normalize_market)
+                    .unwrap_or_else(|| infer_market_from_path(file_path));
+                let fallback_sym = symbol_override
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .unwrap_or_else(|| "UNKNOWN".to_string());
 
-                    if ext == "csv" {
-                        let mut lines = reader.lines();
-                        let Some(Ok(header_line)) = lines.next() else {
+                let file = File::open(file_path)
+                    .map_err(|e| format!("open {}: {e}", file_path.display()))?;
+
+                if ext == "csv" {
+                    let mut rdr = csv::ReaderBuilder::new()
+                        .has_headers(true)
+                        .flexible(true)
+                        .from_reader(file);
+                    let headers = match rdr.headers() {
+                        Ok(h) => h.iter().map(|c| c.trim().to_ascii_lowercase()).collect::<Vec<_>>(),
+                        Err(e) => {
+                            counters.rows_rejected += 1;
+                            if counters.first_error_line.is_none() {
+                                counters.first_error_line = Some(1);
+                                counters.first_error_detail = Some(format!("CSV header error: {e}"));
+                            }
                             continue;
-                        };
-                        let cols: Vec<String> = header_line
-                            .split(',')
-                            .map(|c| c.trim().to_ascii_lowercase())
-                            .collect();
-                        let col_idx = |names: &[&str]| -> Option<usize> {
-                            for n in names {
-                                if let Some(pos) = cols.iter().position(|c| c == n) {
-                                    return Some(pos);
+                        }
+                    };
+                    let col_idx = |names: &[&str]| -> Option<usize> {
+                        for n in names {
+                            if let Some(pos) = headers.iter().position(|c| c == n) {
+                                return Some(pos);
+                            }
+                        }
+                        None
+                    };
+                    let idx_ts = col_idx(&["receive_time_utc_ns", "ts_recv_ns", "ts_ns", "timestamp_ns"]);
+                    let idx_exch = col_idx(&["event_time_utc_ns", "ts_event_ns", "trade_time_utc_ns", "exch_ts_ns"]);
+                    let idx_bid = col_idx(&["best_bid", "best_bid_price", "bid_price", "bid", "bid_0_px"]);
+                    let idx_ask = col_idx(&["best_ask", "best_ask_price", "ask_price", "ask", "ask_0_px"]);
+                    let idx_mid = col_idx(&["mid_price", "mid"]);
+                    let idx_mkt = col_idx(&["market"]);
+                    let idx_sym = col_idx(&["symbol"]);
+                    let idx_src = col_idx(&["source"]);
+                    let idx_state = col_idx(&["state", "health"]);
+
+                    let (Some(i_ts), Some(i_bid), Some(i_ask)) = (idx_ts, idx_bid, idx_ask) else {
+                        counters.rows_rejected += 1;
+                        if counters.first_error_line.is_none() {
+                            counters.first_error_line = Some(1);
+                            counters.first_error_detail = Some("CSV 缺少必要列 (ts/bid/ask)".to_string());
+                        }
+                        continue;
+                    };
+                    for (rec_idx, rec_res) in rdr.records().enumerate() {
+                        if rec_idx % 2048 == 0 {
+                            if let Some(tok) = cancel {
+                                if tok.is_cancelled() {
+                                    return Err("CANCELED".to_string());
                                 }
                             }
-                            None
-                        };
-                        let idx_ts = col_idx(&["receive_time_utc_ns", "ts_recv_ns", "ts_ns", "timestamp_ns"]);
-                        let idx_exch = col_idx(&["event_time_utc_ns", "ts_event_ns", "trade_time_utc_ns", "exch_ts_ns"]);
-                        let idx_bid = col_idx(&["best_bid", "bid_price", "bid", "bid_0_px"]);
-                        let idx_ask = col_idx(&["best_ask", "ask_price", "ask", "ask_0_px"]);
-                        let idx_mid = col_idx(&["mid_price", "mid"]);
-                        let idx_mkt = col_idx(&["market"]);
-                        let idx_sym = col_idx(&["symbol"]);
-                        let idx_src = col_idx(&["source"]);
-                        let idx_state = col_idx(&["state", "health"]);
-
-                        let (Some(i_ts), Some(i_bid), Some(i_ask)) = (idx_ts, idx_bid, idx_ask) else {
-                            continue;
-                        };
-                        for line in lines.flatten() {
-                            let trimmed = line.trim();
-                            if trimmed.is_empty() {
+                        }
+                        counters.rows_read += 1;
+                        let rec = match rec_res {
+                            Ok(r) => r,
+                            Err(e) => {
+                                counters.rows_rejected += 1;
+                                if counters.first_error_line.is_none() {
+                                    counters.first_error_line = Some(rec_idx + 2);
+                                    counters.first_error_detail = Some(format!("CSV parse error: {e}"));
+                                }
                                 continue;
                             }
-                            let parts: Vec<&str> = trimmed.split(',').collect();
-                            let ts = match parts.get(i_ts).and_then(|s| s.trim().parse::<i64>().ok()) {
-                                Some(v) => v,
-                                None => continue,
-                            };
-                            let exch_ts = idx_exch
-                                .and_then(|i| parts.get(i))
-                                .and_then(|s| s.trim().parse::<i64>().ok())
-                                .unwrap_or(ts);
-                            let bid = match parts.get(i_bid).and_then(|s| s.trim().parse::<f64>().ok()) {
-                                Some(v) if v.is_finite() => v,
-                                _ => continue,
-                            };
-                            let ask = match parts.get(i_ask).and_then(|s| s.trim().parse::<f64>().ok()) {
-                                Some(v) if v.is_finite() => v,
-                                _ => continue,
-                            };
-                            let mid = idx_mid
-                                .and_then(|i| parts.get(i))
-                                .and_then(|s| s.trim().parse::<f64>().ok())
-                                .filter(|v| v.is_finite())
-                                .unwrap_or(0.5 * (bid + ask));
-                            let mkt = market_override
-                                .map(normalize_market)
-                                .or_else(|| idx_mkt.and_then(|i| parts.get(i)).map(|s| normalize_market(s)))
-                                .unwrap_or_else(|| fallback_mkt.clone());
-                            let sym = symbol_override
+                        };
+                        let ts = match rec.get(i_ts).and_then(|s| s.trim().parse::<i64>().ok()) {
+                            Some(v) => v,
+                            None => {
+                                counters.rows_rejected += 1;
+                                if counters.first_error_line.is_none() {
+                                    counters.first_error_line = Some(rec_idx + 2);
+                                    counters.first_error_detail = Some("CSV 缺少有效时间戳".to_string());
+                                }
+                                continue;
+                            }
+                        };
+                        let exch_ts = idx_exch
+                            .and_then(|i| rec.get(i))
+                            .and_then(|s| s.trim().parse::<i64>().ok())
+                            .unwrap_or(ts);
+                        let bid = match rec.get(i_bid).and_then(|s| s.trim().parse::<f64>().ok()) {
+                            Some(v) if v.is_finite() => v,
+                            _ => {
+                                counters.rows_rejected += 1;
+                                continue;
+                            }
+                        };
+                        let ask = match rec.get(i_ask).and_then(|s| s.trim().parse::<f64>().ok()) {
+                            Some(v) if v.is_finite() => v,
+                            _ => {
+                                counters.rows_rejected += 1;
+                                continue;
+                            }
+                        };
+                        let mid = idx_mid
+                            .and_then(|i| rec.get(i))
+                            .and_then(|s| s.trim().parse::<f64>().ok())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.5 * (bid + ask));
+                        let mkt = market_override
+                            .map(normalize_market)
+                            .or_else(|| idx_mkt.and_then(|i| rec.get(i)).filter(|s| !s.trim().is_empty()).map(normalize_market))
+                            .unwrap_or_else(|| fallback_mkt.clone());
+                        let sym = symbol_override
+                            .map(|s| s.trim().to_ascii_uppercase())
+                            .or_else(|| idx_sym.and_then(|i| rec.get(i)).map(|s| s.trim().to_ascii_uppercase()))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| fallback_sym.clone());
+                        let src = idx_src
+                            .and_then(|i| rec.get(i))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "exported_csv".to_string());
+                        let health = health_from_state_str(idx_state.and_then(|i| rec.get(i)));
+                        let changed = quote_stmt
+                            .execute(params![mkt, sym, ts, exch_ts, bid, ask, mid, health, src, src_file_str])
+                            .map_err(|e| format!("insert csv quote: {e}"))?;
+                        counters.rows_accepted += 1;
+                        if changed > 0 {
+                            counters.quotes_inserted += 1;
+                        } else {
+                            counters.quotes_deduplicated += 1;
+                        }
+                    }
+                    continue;
+                }
+
+                // JSONL / NDJSON parser
+                let reader = BufReader::new(file);
+                for (line_idx, line_res) in reader.lines().enumerate() {
+                    if line_idx % 2048 == 0 {
+                        if let Some(tok) = cancel {
+                            if tok.is_cancelled() {
+                                return Err("CANCELED".to_string());
+                            }
+                        }
+                    }
+                    let line = match line_res {
+                        Ok(l) => l,
+                        Err(e) => {
+                            counters.rows_read += 1;
+                            counters.rows_rejected += 1;
+                            if counters.first_error_line.is_none() {
+                                counters.first_error_line = Some(line_idx + 1);
+                                counters.first_error_detail = Some(format!("I/O read error: {e}"));
+                            }
+                            continue;
+                        }
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    counters.rows_read += 1;
+                    let obj: serde_json::Value = match serde_json::from_str::<serde_json::Value>(trimmed) {
+                        Ok(v) if v.is_object() => v,
+                        Ok(_) => {
+                            counters.rows_rejected += 1;
+                            if counters.first_error_line.is_none() {
+                                counters.first_error_line = Some(line_idx + 1);
+                                counters.first_error_detail = Some("JSON 行非对象类型".to_string());
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            counters.rows_rejected += 1;
+                            if counters.first_error_line.is_none() {
+                                counters.first_error_line = Some(line_idx + 1);
+                                counters.first_error_detail = Some(format!("JSON 解析失败: {e}"));
+                            }
+                            continue;
+                        }
+                    };
+
+                    let mkt = market_override
+                        .map(normalize_market)
+                        .or_else(|| obj.get("market").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).map(normalize_market))
+                        .unwrap_or_else(|| fallback_mkt.clone());
+                    let sym = symbol_override
+                        .map(|s| s.trim().to_ascii_uppercase())
+                        .or_else(|| {
+                            obj.get("symbol")
+                                .and_then(|v| v.as_str())
                                 .map(|s| s.trim().to_ascii_uppercase())
-                                .or_else(|| idx_sym.and_then(|i| parts.get(i)).map(|s| s.trim().to_ascii_uppercase()))
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| fallback_sym.clone());
-                            let src = idx_src
-                                .and_then(|i| parts.get(i))
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| "exported_csv".to_string());
-                            let health = health_from_state_str(idx_state.and_then(|i| parts.get(i).copied()));
-                            quote_stmt
-                                .execute(params![
-                                    mkt,
-                                    sym,
-                                    ts,
-                                    exch_ts,
-                                    bid,
-                                    ask,
-                                    mid,
-                                    health,
-                                    src,
-                                    src_file_str
-                                ])
-                                .map_err(|e| format!("insert csv quote: {e}"))?;
-                            quotes_inserted += 1;
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| fallback_sym.clone());
+
+                    let record_type = obj
+                        .get("record_type")
+                        .or_else(|| obj.get("event_type"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let source_str = obj
+                        .get("source")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "recorder".to_string());
+
+                    // 1) Recorder L2 orderbook frame OR bq_research OrderBookSnapshotEvent
+                    if (obj.get("bids").is_some() && obj.get("asks").is_some())
+                        || record_type == "OrderBookSnapshotEvent"
+                    {
+                        let ts = match parse_i64_val(
+                            obj.get("receive_time_utc_ns")
+                                .or_else(|| obj.get("ts_recv_ns"))
+                                .or_else(|| obj.get("ts_ns")),
+                        ) {
+                            Some(v) => v,
+                            None => {
+                                counters.rows_rejected += 1;
+                                continue;
+                            }
+                        };
+                        let exch_ts = parse_i64_val(
+                            obj.get("event_time_utc_ns")
+                                .or_else(|| obj.get("ts_event_ns"))
+                                .or_else(|| obj.get("transaction_time_utc_ns")),
+                        )
+                        .unwrap_or(ts);
+                        let bids = parse_levels(obj.get("bids"));
+                        let asks = parse_levels(obj.get("asks"));
+                        if bids.is_empty() || asks.is_empty() {
+                            counters.rows_rejected += 1;
+                            continue;
+                        }
+                        let best_bid = bids[0][0];
+                        let best_ask = asks[0][0];
+                        let mid = parse_f64_val(obj.get("mid_price").or_else(|| obj.get("mid")))
+                            .unwrap_or(0.5 * (best_bid + best_ask));
+                        let spread = parse_f64_val(obj.get("spread"))
+                            .unwrap_or((best_ask - best_bid).max(0.0));
+                        let imb5 = parse_f64_val(obj.get("top_5_depth_imbalance"))
+                            .unwrap_or_else(|| compute_imbalance(&bids, &asks, 5));
+                        let imb10 = parse_f64_val(obj.get("top_10_depth_imbalance"))
+                            .unwrap_or_else(|| compute_imbalance(&bids, &asks, 10));
+                        let update_id = parse_i64_val(
+                            obj.get("update_id").or_else(|| obj.get("last_update_id")),
+                        )
+                        .unwrap_or(0);
+                        let health =
+                            health_from_state_str(obj.get("state").and_then(|v| v.as_str()));
+                        let chunk_id = obj
+                            .get("source_chunk_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let bids_json = serde_json::to_string(&bids).unwrap_or_else(|_| "[]".to_string());
+                        let asks_json = serde_json::to_string(&asks).unwrap_or_else(|_| "[]".to_string());
+
+                        let l2_changed = l2_stmt
+                            .execute(params![
+                                mkt, sym, ts, exch_ts, update_id, best_bid, best_ask, mid, spread,
+                                imb5, imb10, bids_json, asks_json, health, source_str, chunk_id, src_file_str
+                            ])
+                            .map_err(|e| format!("insert l2 frame: {e}"))?;
+                        counters.rows_accepted += 1;
+                        if l2_changed > 0 {
+                            counters.l2_frames_inserted += 1;
+                        } else {
+                            counters.l2_frames_deduplicated += 1;
+                        }
+
+                        // Populate top-of-book quote_events track idempotently
+                        let q_changed = quote_stmt
+                            .execute(params![
+                                mkt, sym, ts, exch_ts, best_bid, best_ask, mid, health, source_str, src_file_str
+                            ])
+                            .map_err(|e| format!("insert l2 top quote: {e}"))?;
+                        if q_changed > 0 {
+                            counters.quotes_inserted += 1;
+                        } else {
+                            counters.quotes_deduplicated += 1;
                         }
                         continue;
                     }
 
-                    // JSONL / NDJSON parser
-                    for (line_idx, line_res) in reader.lines().enumerate() {
-                        let line = match line_res {
-                            Ok(l) => l,
-                            Err(_) => continue,
-                        };
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() || !trimmed.starts_with('{') {
-                            continue;
-                        }
-                        let obj: serde_json::Value = match serde_json::from_str(trimmed) {
-                            Ok(v) => v,
-                            Err(_) => continue,
-                        };
-
-                        let mkt = market_override
-                            .map(normalize_market)
-                            .or_else(|| obj.get("market").and_then(|v| v.as_str()).map(normalize_market))
-                            .unwrap_or_else(|| fallback_mkt.clone());
-                        let sym = symbol_override
-                            .map(|s| s.trim().to_ascii_uppercase())
-                            .or_else(|| {
-                                obj.get("symbol")
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.trim().to_ascii_uppercase())
-                            })
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| fallback_sym.clone());
-
-                        let record_type = obj
-                            .get("record_type")
-                            .or_else(|| obj.get("event_type"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let source_str = obj
-                            .get("source")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "recorder".to_string());
-
-                        // 1) Recorder L2 orderbook frame OR bq_research OrderBookSnapshotEvent
-                        if (obj.get("bids").is_some() && obj.get("asks").is_some())
-                            || record_type == "OrderBookSnapshotEvent"
-                        {
-                            let ts = match parse_i64_val(
-                                obj.get("receive_time_utc_ns")
-                                    .or_else(|| obj.get("ts_recv_ns"))
-                                    .or_else(|| obj.get("ts_ns")),
-                            ) {
-                                Some(v) => v,
-                                None => continue,
-                            };
-                            let exch_ts = parse_i64_val(
-                                obj.get("event_time_utc_ns")
-                                    .or_else(|| obj.get("ts_event_ns"))
-                                    .or_else(|| obj.get("transaction_time_utc_ns")),
-                            )
-                            .unwrap_or(ts);
-                            let bids = parse_levels(obj.get("bids"));
-                            let asks = parse_levels(obj.get("asks"));
-                            if bids.is_empty() || asks.is_empty() {
+                    // 2) Liquidation / forceOrder record
+                    if record_type == "liquidation"
+                        || record_type == "LiquidationEvent"
+                        || obj.get("stream").and_then(|v| v.as_str()) == Some("liquidation")
+                    {
+                        let ts = match parse_i64_val(
+                            obj.get("receive_time_utc_ns")
+                                .or_else(|| obj.get("ts_recv_ns"))
+                                .or_else(|| obj.get("trade_time_utc_ns"))
+                                .or_else(|| obj.get("event_time_utc_ns")),
+                        ) {
+                            Some(v) => v,
+                            None => {
+                                counters.rows_rejected += 1;
                                 continue;
                             }
-                            let best_bid = bids[0][0];
-                            let best_ask = asks[0][0];
-                            let mid = parse_f64_val(obj.get("mid_price").or_else(|| obj.get("mid")))
-                                .unwrap_or(0.5 * (best_bid + best_ask));
-                            let spread = parse_f64_val(obj.get("spread"))
-                                .unwrap_or((best_ask - best_bid).max(0.0));
-                            let imb5 = parse_f64_val(obj.get("top_5_depth_imbalance"))
-                                .unwrap_or_else(|| compute_imbalance(&bids, &asks, 5));
-                            let imb10 = parse_f64_val(obj.get("top_10_depth_imbalance"))
-                                .unwrap_or_else(|| compute_imbalance(&bids, &asks, 10));
-                            let update_id = parse_i64_val(
-                                obj.get("update_id").or_else(|| obj.get("last_update_id")),
-                            )
-                            .unwrap_or(0);
-                            let health =
-                                health_from_state_str(obj.get("state").and_then(|v| v.as_str()));
-                            let chunk_id = obj
-                                .get("source_chunk_id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let bids_json = serde_json::to_string(&bids).unwrap_or_else(|_| "[]".to_string());
-                            let asks_json = serde_json::to_string(&asks).unwrap_or_else(|_| "[]".to_string());
-
-                            l2_stmt
-                                .execute(params![
-                                    mkt,
-                                    sym,
-                                    ts,
-                                    exch_ts,
-                                    update_id,
-                                    best_bid,
-                                    best_ask,
-                                    mid,
-                                    spread,
-                                    imb5,
-                                    imb10,
-                                    bids_json,
-                                    asks_json,
-                                    health,
-                                    source_str,
-                                    chunk_id,
-                                    src_file_str
-                                ])
-                                .map_err(|e| format!("insert l2 frame: {e}"))?;
-                            l2_frames_inserted += 1;
-
-                            // Also populate top-of-book quote_events track with real source
-                            quote_stmt
-                                .execute(params![
-                                    mkt,
-                                    sym,
-                                    ts,
-                                    exch_ts,
-                                    best_bid,
-                                    best_ask,
-                                    mid,
-                                    health,
-                                    source_str,
-                                    src_file_str
-                                ])
-                                .map_err(|e| format!("insert l2 top quote: {e}"))?;
-                            quotes_inserted += 1;
-                            continue;
+                        };
+                        let exch_ts = parse_i64_val(
+                            obj.get("trade_time_utc_ns")
+                                .or_else(|| obj.get("event_time_utc_ns"))
+                                .or_else(|| obj.get("ts_event_ns")),
+                        )
+                        .or_else(|| parse_i64_val(obj.get("trade_time_ms")).map(|ms| ms.saturating_mul(1_000_000)))
+                        .unwrap_or(ts);
+                        let side = obj
+                            .get("side")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("UNKNOWN")
+                            .trim()
+                            .to_ascii_uppercase();
+                        let price = parse_f64_val(obj.get("price")).unwrap_or(0.0);
+                        let avg_price = parse_f64_val(obj.get("average_price").or_else(|| obj.get("avg_price")))
+                            .filter(|v| *v > 0.0)
+                            .unwrap_or(price);
+                        let orig_qty = parse_f64_val(
+                            obj.get("original_quantity")
+                                .or_else(|| obj.get("orig_qty"))
+                                .or_else(|| obj.get("quantity")),
+                        )
+                        .unwrap_or(0.0);
+                        let filled_qty = parse_f64_val(
+                            obj.get("accumulated_filled_quantity")
+                                .or_else(|| obj.get("last_filled_quantity"))
+                                .or_else(|| obj.get("filled_qty"))
+                                .or_else(|| obj.get("quantity")),
+                        )
+                        .unwrap_or(orig_qty);
+                        let notional = (avg_price * filled_qty).abs();
+                        let changed = liq_stmt
+                            .execute(params![
+                                mkt, sym, ts, exch_ts, side, price, avg_price, orig_qty, filled_qty,
+                                notional, source_str, src_file_str
+                            ])
+                            .map_err(|e| format!("insert liquidation: {e}"))?;
+                        counters.rows_accepted += 1;
+                        if changed > 0 {
+                            counters.liquidations_inserted += 1;
                         }
+                        continue;
+                    }
 
-                        // 2) Trade / AggTrade record
-                        if record_type == "agg_trade"
-                            || record_type == "AggTradeEvent"
-                            || obj.get("agg_trade_id").is_some()
-                        {
-                            let ts = match parse_i64_val(
-                                obj.get("receive_time_utc_ns")
-                                    .or_else(|| obj.get("ts_recv_ns"))
-                                    .or_else(|| obj.get("trade_time_utc_ns"))
-                                    .or_else(|| obj.get("ts_event_ns")),
-                            ) {
-                                Some(v) => v,
-                                None => continue,
-                            };
-                            let exch_ts = parse_i64_val(
-                                obj.get("trade_time_utc_ns")
-                                    .or_else(|| obj.get("ts_event_ns"))
-                                    .or_else(|| obj.get("event_time_utc_ns")),
-                            )
-                            .unwrap_or(ts);
-                            let price = match parse_f64_val(obj.get("price")) {
-                                Some(v) => v,
-                                None => continue,
-                            };
-                            let qty = match parse_f64_val(obj.get("quantity").or_else(|| obj.get("qty"))) {
-                                Some(v) => v,
-                                None => continue,
-                            };
-                            let agg_id = obj
-                                .get("agg_trade_id")
-                                .and_then(|v| {
-                                    v.as_str()
-                                        .map(|s| s.to_string())
-                                        .or_else(|| v.as_i64().map(|i| i.to_string()))
-                                        .or_else(|| v.as_u64().map(|u| u.to_string()))
-                                })
-                                .unwrap_or_else(|| format!("synthetic_key_{ts}_{line_idx}"));
-                            let buyer_is_maker = if obj
-                                .get("buyer_is_maker")
-                                .or_else(|| obj.get("is_buyer_maker"))
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false)
-                            {
-                                1i64
-                            } else {
-                                0i64
-                            };
-                            let health =
-                                health_from_state_str(obj.get("state").and_then(|v| v.as_str()));
-
-                            let changed = trade_stmt
-                                .execute(params![
-                                    mkt,
-                                    sym,
-                                    agg_id,
-                                    ts,
-                                    exch_ts,
-                                    price,
-                                    qty,
-                                    buyer_is_maker,
-                                    health,
-                                    source_str,
-                                    src_file_str
-                                ])
-                                .map_err(|e| format!("insert trade: {e}"))?;
-                            if changed > 0 {
-                                trades_inserted += 1;
-                            } else {
-                                trades_deduplicated += 1;
+                    // 3) Trade / AggTrade record
+                    if record_type == "agg_trade"
+                        || record_type == "AggTradeEvent"
+                        || obj.get("agg_trade_id").is_some()
+                        || obj.get("aggregate_trade_id").is_some()
+                    {
+                        let ts = match parse_i64_val(
+                            obj.get("receive_time_utc_ns")
+                                .or_else(|| obj.get("ts_recv_ns"))
+                                .or_else(|| obj.get("trade_time_utc_ns"))
+                                .or_else(|| obj.get("ts_event_ns")),
+                        ) {
+                            Some(v) => v,
+                            None => {
+                                counters.rows_rejected += 1;
+                                continue;
                             }
-                            continue;
-                        }
-
-                        // 3) Quote / BookTickerEvent
-                        if record_type == "BookTickerEvent"
-                            || (obj.get("best_bid").is_some() && obj.get("best_ask").is_some())
-                            || (obj.get("bid_price").is_some() && obj.get("ask_price").is_some())
+                        };
+                        let exch_ts = parse_i64_val(
+                            obj.get("trade_time_utc_ns")
+                                .or_else(|| obj.get("trade_time_ns"))
+                                .or_else(|| obj.get("ts_event_ns"))
+                                .or_else(|| obj.get("event_time_utc_ns")),
+                        )
+                        .or_else(|| parse_i64_val(obj.get("trade_time_ms")).map(|ms| ms.saturating_mul(1_000_000)))
+                        .unwrap_or(ts);
+                        let price = match parse_f64_val(obj.get("price")) {
+                            Some(v) => v,
+                            None => {
+                                counters.rows_rejected += 1;
+                                continue;
+                            }
+                        };
+                        let qty = match parse_f64_val(obj.get("quantity").or_else(|| obj.get("qty"))) {
+                            Some(v) => v,
+                            None => {
+                                counters.rows_rejected += 1;
+                                continue;
+                            }
+                        };
+                        let agg_id = obj
+                            .get("agg_trade_id")
+                            .or_else(|| obj.get("aggregate_trade_id"))
+                            .and_then(|v| {
+                                v.as_str()
+                                    .map(|s| s.to_string())
+                                    .or_else(|| v.as_i64().map(|i| i.to_string()))
+                                    .or_else(|| v.as_u64().map(|u| u.to_string()))
+                            })
+                            .unwrap_or_else(|| format!("synthetic_key_{ts}_{line_idx}"));
+                        let buyer_is_maker = if obj
+                            .get("buyer_is_maker")
+                            .or_else(|| obj.get("is_buyer_maker"))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
                         {
-                            let ts = match parse_i64_val(
-                                obj.get("receive_time_utc_ns")
-                                    .or_else(|| obj.get("ts_recv_ns"))
-                                    .or_else(|| obj.get("ts_ns")),
-                            ) {
-                                Some(v) => v,
-                                None => continue,
-                            };
-                            let exch_ts = parse_i64_val(
-                                obj.get("event_time_utc_ns").or_else(|| obj.get("ts_event_ns")),
-                            )
-                            .unwrap_or(ts);
-                            let bid = match parse_f64_val(
-                                obj.get("best_bid").or_else(|| obj.get("bid_price")),
-                            ) {
-                                Some(v) => v,
-                                None => continue,
-                            };
-                            let ask = match parse_f64_val(
-                                obj.get("best_ask").or_else(|| obj.get("ask_price")),
-                            ) {
-                                Some(v) => v,
-                                None => continue,
-                            };
-                            let mid = parse_f64_val(obj.get("mid_price").or_else(|| obj.get("mid")))
-                                .unwrap_or(0.5 * (bid + ask));
-                            let health =
-                                health_from_state_str(obj.get("state").and_then(|v| v.as_str()));
-                            quote_stmt
-                                .execute(params![
-                                    mkt,
-                                    sym,
-                                    ts,
-                                    exch_ts,
-                                    bid,
-                                    ask,
-                                    mid,
-                                    health,
-                                    source_str,
-                                    src_file_str
-                                ])
-                                .map_err(|e| format!("insert bbo quote: {e}"))?;
-                            quotes_inserted += 1;
-                            continue;
+                            1i64
+                        } else {
+                            0i64
+                        };
+                        let health =
+                            health_from_state_str(obj.get("state").and_then(|v| v.as_str()));
+
+                        let changed = trade_stmt
+                            .execute(params![
+                                mkt, sym, agg_id, ts, exch_ts, price, qty, buyer_is_maker, health, source_str, src_file_str
+                            ])
+                            .map_err(|e| format!("insert trade: {e}"))?;
+                        counters.rows_accepted += 1;
+                        if changed > 0 {
+                            counters.trades_inserted += 1;
+                        } else {
+                            counters.trades_deduplicated += 1;
+                            if let Ok(Some((ex_px, ex_qty))) = trade_lookup_stmt
+                                .query_row(params![mkt, sym, agg_id], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)))
+                                .optional()
+                            {
+                                if (ex_px - price).abs() > 1e-12 || (ex_qty - qty).abs() > 1e-12 {
+                                    counters.conflicts_detected += 1;
+                                    let _ = conflict_stmt.execute(params![
+                                        src_file_str,
+                                        "agg_trade",
+                                        agg_id,
+                                        "SAME_KEY_DIFFERENT_PAYLOAD",
+                                        format!("price={ex_px},qty={ex_qty}"),
+                                        format!("price={price},qty={qty}")
+                                    ]);
+                                }
+                            }
                         }
+                        continue;
+                    }
+
+                    // 4) Quote / BookTickerEvent (supports both Recorder & bq_feed event_to_dict field names!)
+                    if record_type == "BookTickerEvent"
+                        || record_type == "book_ticker"
+                        || obj.get("stream").and_then(|v| v.as_str()) == Some("book_ticker")
+                        || (obj.get("best_bid_price").is_some() && obj.get("best_ask_price").is_some())
+                        || (obj.get("best_bid").is_some() && obj.get("best_ask").is_some())
+                        || (obj.get("bid_price").is_some() && obj.get("ask_price").is_some())
+                    {
+                        let ts = match parse_i64_val(
+                            obj.get("receive_time_utc_ns")
+                                .or_else(|| obj.get("ts_recv_ns"))
+                                .or_else(|| obj.get("ts_ns")),
+                        ) {
+                            Some(v) => v,
+                            None => {
+                                counters.rows_rejected += 1;
+                                continue;
+                            }
+                        };
+                        let exch_ts = parse_i64_val(
+                            obj.get("event_time_utc_ns")
+                                .or_else(|| obj.get("exchange_event_time_ns"))
+                                .or_else(|| obj.get("ts_event_ns")),
+                        )
+                        .or_else(|| parse_i64_val(obj.get("exchange_event_time_ms")).map(|ms| ms.saturating_mul(1_000_000)))
+                        .unwrap_or(ts);
+                        let bid = match parse_f64_val(
+                            obj.get("best_bid_price")
+                                .or_else(|| obj.get("best_bid"))
+                                .or_else(|| obj.get("bid_price")),
+                        ) {
+                            Some(v) => v,
+                            None => {
+                                counters.rows_rejected += 1;
+                                continue;
+                            }
+                        };
+                        let ask = match parse_f64_val(
+                            obj.get("best_ask_price")
+                                .or_else(|| obj.get("best_ask"))
+                                .or_else(|| obj.get("ask_price")),
+                        ) {
+                            Some(v) => v,
+                            None => {
+                                counters.rows_rejected += 1;
+                                continue;
+                            }
+                        };
+                        let mid = parse_f64_val(obj.get("mid_price").or_else(|| obj.get("mid")))
+                            .unwrap_or(0.5 * (bid + ask));
+                        let health =
+                            health_from_state_str(obj.get("state").and_then(|v| v.as_str()));
+                        let q_changed = quote_stmt
+                            .execute(params![
+                                mkt, sym, ts, exch_ts, bid, ask, mid, health, source_str, src_file_str
+                            ])
+                            .map_err(|e| format!("insert bbo quote: {e}"))?;
+                        counters.rows_accepted += 1;
+                        if q_changed > 0 {
+                            counters.quotes_inserted += 1;
+                        } else {
+                            counters.quotes_deduplicated += 1;
+                        }
+                        continue;
+                    }
+
+                    // Unrecognized JSON row -> count as rejected so malformed/unsupported files cannot silently wipe index
+                    counters.rows_rejected += 1;
+                    if counters.first_error_line.is_none() {
+                        counters.first_error_line = Some(line_idx + 1);
+                        counters.first_error_detail = Some(format!("不支持的记录类型: '{record_type}'"));
                     }
                 }
             }
-            tx.commit().map_err(|e| format!("commit import tx: {e}"))?;
+        }
 
-            rebuild_quote_rollups(&mut conn)?;
-
-            let built_at = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-                .to_string();
-            conn.execute(
-                "INSERT OR REPLACE INTO index_meta (key, value) VALUES ('built_at_ns', ?1)",
-                params![built_at],
-            )
-            .map_err(|e| format!("save built_at_ns: {e}"))?;
-
-            let mut markets: Vec<String> = Vec::new();
-            {
-                let mut ms = conn
-                    .prepare(
-                        "SELECT DISTINCT market FROM (
-                            SELECT market FROM quote_events
-                            UNION SELECT market FROM trade_events
-                            UNION SELECT market FROM orderbook_frames
-                         ) ORDER BY market ASC",
-                    )
-                    .map_err(|e| format!("list markets: {e}"))?;
-                for m in ms.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?.flatten() {
-                    markets.push(m);
-                }
-            }
-            let mut symbols: Vec<String> = Vec::new();
-            {
-                let mut ss = conn
-                    .prepare(
-                        "SELECT DISTINCT symbol FROM (
-                            SELECT symbol FROM quote_events
-                            UNION SELECT symbol FROM trade_events
-                            UNION SELECT symbol FROM orderbook_frames
-                         ) ORDER BY symbol ASC",
-                    )
-                    .map_err(|e| format!("list symbols: {e}"))?;
-                for s in ss.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?.flatten() {
-                    symbols.push(s);
-                }
-            }
-
-            // Flush WAL and switch staging DB to single-file DELETE mode before atomic rename
-            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
-                .map_err(|e| format!("checkpoint staging: {e}"))?;
+        // CRITICAL SAFETY: If zero valid rows were accepted and any row was rejected (e.g. malformed file),
+        // abort staging WITHOUT overwriting an existing live index!
+        if counters.rows_accepted == 0 && counters.rows_rejected > 0 {
+            tx.rollback().map_err(|e| format!("rollback failed import: {e}"))?;
             drop(conn);
-            let _ = fs::remove_file(format!("{}-wal", staging_path.to_string_lossy()));
-            let _ = fs::remove_file(format!("{}-shm", staging_path.to_string_lossy()));
+            return Ok(counters);
+        }
 
-            Ok((
-                quotes_inserted,
-                trades_inserted,
-                trades_deduplicated,
-                l2_frames_inserted,
-                markets,
-                symbols,
-            ))
-        })();
+        tx.commit().map_err(|e| format!("commit import tx: {e}"))?;
+        rebuild_quote_rollups(&mut conn)?;
+
+        let built_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .to_string();
+        conn.execute(
+            "INSERT OR REPLACE INTO index_meta (key, value) VALUES ('built_at_ns', ?1)",
+            params![built_at],
+        )
+        .map_err(|e| format!("save built_at_ns: {e}"))?;
+
+        {
+            let mut ms = conn
+                .prepare(
+                    "SELECT DISTINCT market FROM (
+                        SELECT market FROM quote_events
+                        UNION SELECT market FROM trade_events
+                        UNION SELECT market FROM orderbook_frames
+                        UNION SELECT market FROM liquidation_events
+                     ) ORDER BY market ASC",
+                )
+                .map_err(|e| format!("list markets: {e}"))?;
+            for m in ms.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?.flatten() {
+                counters.markets.push(m);
+            }
+        }
+        {
+            let mut ss = conn
+                .prepare(
+                    "SELECT DISTINCT symbol FROM (
+                        SELECT symbol FROM quote_events
+                        UNION SELECT symbol FROM trade_events
+                        UNION SELECT symbol FROM orderbook_frames
+                        UNION SELECT symbol FROM liquidation_events
+                     ) ORDER BY symbol ASC",
+                )
+                .map_err(|e| format!("list symbols: {e}"))?;
+            for s in ss.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?.flatten() {
+                counters.symbols.push(s);
+            }
+        }
+
+        // Flush WAL and switch staging DB to single-file DELETE mode before atomic rename
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+            .map_err(|e| format!("checkpoint staging: {e}"))?;
+        drop(conn);
+        let _ = fs::remove_file(format!("{}-wal", staging_path.to_string_lossy()));
+        let _ = fs::remove_file(format!("{}-shm", staging_path.to_string_lossy()));
+
+        Ok(counters)
+    })();
 
     match build_result {
-        Ok((quotes_inserted, trades_inserted, trades_deduplicated, l2_frames_inserted, markets, symbols)) => {
-            // Remove stale sidecars on target before swap
+        Ok(c) => {
+            if c.rows_accepted == 0 && c.rows_rejected > 0 {
+                // Preserve existing index untouched!
+                let _ = fs::remove_file(&staging_path);
+                let _ = fs::remove_file(format!("{}-wal", staging_path.to_string_lossy()));
+                let _ = fs::remove_file(format!("{}-shm", staging_path.to_string_lossy()));
+                return Ok(IndexImportSummary {
+                    status: if existing_was_valid {
+                        "REJECTED_PRESERVED_EXISTING".to_string()
+                    } else {
+                        "REJECTED_NO_VALID_ROWS".to_string()
+                    },
+                    index_path: target_db_path.to_string_lossy().to_string(),
+                    schema_version: INDEX_SCHEMA_VERSION.to_string(),
+                    files_imported: files.iter().map(|p| p.to_string_lossy().to_string()).collect(),
+                    quotes_inserted: 0,
+                    quotes_deduplicated: 0,
+                    trades_inserted: 0,
+                    trades_deduplicated: 0,
+                    l2_frames_inserted: 0,
+                    l2_frames_deduplicated: 0,
+                    liquidations_inserted: 0,
+                    rows_read: c.rows_read,
+                    rows_accepted: 0,
+                    rows_rejected: c.rows_rejected,
+                    conflicts_detected: 0,
+                    first_error_line: c.first_error_line,
+                    first_error_detail: c.first_error_detail,
+                    markets: vec![],
+                    symbols: vec![],
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
+
+            if let Some(tok) = cancel {
+                if tok.is_cancelled() {
+                    let _ = fs::remove_file(&staging_path);
+                    return Err("CANCELED".to_string());
+                }
+            }
+
+            // Safe swap: remove stale WAL/SHM sidecars, then atomically replace target
+            // (On Windows, if target is held by an active reader, keep backup so failure never deletes target!)
             let _ = fs::remove_file(format!("{}-wal", target_db_path.to_string_lossy()));
             let _ = fs::remove_file(format!("{}-shm", target_db_path.to_string_lossy()));
-            // Atomic swap (Windows requires removing existing target first if rename fails)
-            if let Err(_e) = fs::rename(&staging_path, target_db_path) {
-                let _ = fs::remove_file(target_db_path);
-                fs::rename(&staging_path, target_db_path)
-                    .map_err(|e| format!("atomic swap index db: {e}"))?;
+            if let Err(_first_err) = fs::rename(&staging_path, target_db_path) {
+                let backup_path = target_db_path.with_extension(format!("sqlite3.bak.{}", std::process::id()));
+                if target_db_path.is_file() {
+                    fs::rename(target_db_path, &backup_path)
+                        .map_err(|e| format!("atomic backup before swap: {e}"))?;
+                }
+                match fs::rename(&staging_path, target_db_path) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&backup_path);
+                    }
+                    Err(swap_err) => {
+                        if backup_path.is_file() {
+                            let _ = fs::rename(&backup_path, target_db_path);
+                        }
+                        let _ = fs::remove_file(&staging_path);
+                        return Err(format!("atomic swap index db (old index preserved): {swap_err}"));
+                    }
+                }
             }
             Ok(IndexImportSummary {
-                status: "OK".to_string(),
+                status: if c.rows_rejected > 0 || c.conflicts_detected > 0 {
+                    "OK_WITH_WARNINGS".to_string()
+                } else {
+                    "OK".to_string()
+                },
                 index_path: target_db_path.to_string_lossy().to_string(),
                 schema_version: INDEX_SCHEMA_VERSION.to_string(),
                 files_imported: files.iter().map(|p| p.to_string_lossy().to_string()).collect(),
-                quotes_inserted,
-                trades_inserted,
-                trades_deduplicated,
-                l2_frames_inserted,
-                markets,
-                symbols,
+                quotes_inserted: c.quotes_inserted,
+                quotes_deduplicated: c.quotes_deduplicated,
+                trades_inserted: c.trades_inserted,
+                trades_deduplicated: c.trades_deduplicated,
+                l2_frames_inserted: c.l2_frames_inserted,
+                l2_frames_deduplicated: c.l2_frames_deduplicated,
+                liquidations_inserted: c.liquidations_inserted,
+                rows_read: c.rows_read,
+                rows_accepted: c.rows_accepted,
+                rows_rejected: c.rows_rejected,
+                conflicts_detected: c.conflicts_detected,
+                first_error_line: c.first_error_line,
+                first_error_detail: c.first_error_detail,
+                markets: c.markets,
+                symbols: c.symbols,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             })
         }
@@ -1817,27 +2266,33 @@ pub fn query_trade_klines(
     }
 
     let conn = Connection::open(db_path).map_err(|e| format!("open sqlite index: {e}"))?;
-    let ts_col = clock_mode.ts_column();
+    // P0 Causal Separation:
+    // - Visibility gate: in StrategyVisible mode, strictly filter `ts_ns <= visible_cutoff_ns` (receive/visible clock).
+    // - Candle bucketing & intra-bar ordering: ALWAYS bucket by exchange trade time (`exch_ts_ns`) and order by
+    //   `(exch_ts_ns ASC, CAST(agg_trade_id AS INTEGER) ASC, agg_trade_id ASC)` so same-timestamp open/close are
+    //   deterministic and trades received after minute close never leak into earlier cursor T or corrupt minute bars!
+    let vis_col = clock_mode.ts_column();
     let eff_end = effective_upper_exclusive(end_ns, visible_cutoff_ns);
 
     let sql = format!(
-        "SELECT {ts_col}, agg_trade_id, price, qty, buyer_is_maker, health, source
+        "SELECT ts_ns, exch_ts_ns, agg_trade_id, price, qty, buyer_is_maker, health, source
          FROM trade_events
          WHERE market = ?1 AND symbol = ?2
-           AND (?3 IS NULL OR {ts_col} >= ?3)
-           AND (?4 IS NULL OR {ts_col} < ?4)
-         ORDER BY {ts_col} ASC, CAST(agg_trade_id AS INTEGER) ASC, agg_trade_id ASC"
+           AND (?3 IS NULL OR {vis_col} >= ?3)
+           AND (?4 IS NULL OR {vis_col} < ?4)
+         ORDER BY exch_ts_ns ASC, CAST(agg_trade_id AS INTEGER) ASC, agg_trade_id ASC"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| format!("prep trade klines: {e}"))?;
     let rows = stmt
         .query_map(params![norm_mkt, norm_sym, start_ns, eff_end], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
-                r.get::<_, f64>(2)?,
+                r.get::<_, i64>(1)?,
                 r.get::<_, f64>(3)?,
-                r.get::<_, i64>(4)?,
+                r.get::<_, f64>(4)?,
                 r.get::<_, i64>(5)?,
-                r.get::<_, String>(6)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, String>(7)?,
             ))
         })
         .map_err(|e| format!("run trade klines: {e}"))?;
@@ -1851,8 +2306,12 @@ pub fn query_trade_klines(
         volume: f64,
         buy_volume: f64,
         sell_volume: f64,
+        buy_notional: f64,
+        sell_notional: f64,
+        pv_sum: f64,
         count: usize,
         min_health: i64,
+        max_recv_ts: i64,
         source: String,
     }
 
@@ -1863,21 +2322,26 @@ pub fn query_trade_klines(
     let mut max_ts: Option<i64> = None;
 
     for row in rows {
-        let (ts, price, qty, buyer_is_maker, health, src) =
+        let (recv_ts, exch_ts, price, qty, buyer_is_maker, health, src) =
             row.map_err(|e| format!("read trade row: {e}"))?;
+        let vis_ts = match clock_mode {
+            ClockMode::StrategyVisible => recv_ts,
+            ClockMode::ExchangeDiagnostic => exch_ts,
+        };
         total_trades += 1;
         total_volume += qty;
-        if min_ts.map(|m| ts < m).unwrap_or(true) {
-            min_ts = Some(ts);
+        if min_ts.map(|m| vis_ts < m).unwrap_or(true) {
+            min_ts = Some(vis_ts);
         }
-        if max_ts.map(|m| ts > m).unwrap_or(true) {
-            max_ts = Some(ts);
+        if max_ts.map(|m| vis_ts > m).unwrap_or(true) {
+            max_ts = Some(vis_ts);
         }
-        let bkt = ts.div_euclid(bar_ns) * bar_ns;
-        let (bv, sv) = if buyer_is_maker == 0 {
-            (qty, 0.0)
+        let bkt = exch_ts.div_euclid(bar_ns) * bar_ns;
+        let notional = price * qty;
+        let (bv, sv, bn, sn) = if buyer_is_maker == 0 {
+            (qty, 0.0, notional, 0.0)
         } else {
-            (0.0, qty)
+            (0.0, qty, 0.0, notional)
         };
         match map.get_mut(&bkt) {
             Some(acc) => {
@@ -1891,9 +2355,15 @@ pub fn query_trade_klines(
                 acc.volume += qty;
                 acc.buy_volume += bv;
                 acc.sell_volume += sv;
+                acc.buy_notional += bn;
+                acc.sell_notional += sn;
+                acc.pv_sum += notional;
                 acc.count += 1;
                 if health < acc.min_health {
                     acc.min_health = health;
+                }
+                if recv_ts > acc.max_recv_ts {
+                    acc.max_recv_ts = recv_ts;
                 }
             }
             None => {
@@ -1908,8 +2378,12 @@ pub fn query_trade_klines(
                         volume: qty,
                         buy_volume: bv,
                         sell_volume: sv,
+                        buy_notional: bn,
+                        sell_notional: sn,
+                        pv_sum: notional,
                         count: 1,
                         min_health: health,
+                        max_recv_ts: recv_ts,
                         source: src,
                     },
                 );
@@ -1921,8 +2395,21 @@ pub fn query_trade_klines(
     for (_k, acc) in map {
         let close_ts = acc.open_ts.saturating_add(bar_ns);
         let is_forming = visible_cutoff_ns
-            .map(|cut| close_ts > cut.saturating_add(1))
+            .map(|cut| close_ts > cut)
             .unwrap_or(false);
+        let late_revision = !is_forming && acc.max_recv_ts >= close_ts;
+        let bar_status = if is_forming {
+            "forming"
+        } else if late_revision {
+            "late_revision"
+        } else {
+            "closed"
+        };
+        let vwap = if acc.volume > 0.0 {
+            acc.pv_sum / acc.volume
+        } else {
+            acc.close
+        };
         bars.push(TradeKlineBar {
             open_ts_ns: acc.open_ts.to_string(),
             close_ts_ns: close_ts.to_string(),
@@ -1933,8 +2420,13 @@ pub fn query_trade_klines(
             volume: acc.volume,
             buy_volume: acc.buy_volume,
             sell_volume: acc.sell_volume,
+            buy_notional: acc.buy_notional,
+            sell_notional: acc.sell_notional,
+            vwap,
             trade_count: acc.count,
             is_forming,
+            late_revision,
+            bar_status: bar_status.to_string(),
             health: acc.min_health,
             source: acc.source,
         });
@@ -2153,5 +2645,490 @@ pub fn query_recent_trades(
         symbol: norm_sym,
         visible_cutoff_ns: visible_cutoff_ns.map(|v| v.to_string()),
         trades,
+    })
+}
+
+/// Strict backward as-of orderbook lookup bounded by `(market, symbol, max_age_ns)` and health status.
+/// Never returns a future frame before frame 0 and never silently carries a stale book across hours/gaps!
+pub fn query_l2_as_of(
+    db_path: &Path,
+    market: &str,
+    symbol: &str,
+    clock_mode: ClockMode,
+    cursor_ts_ns: i64,
+    max_age_ns: i64,
+) -> Result<L2AsOfResponse, String> {
+    let norm_mkt = normalize_market(market);
+    let norm_sym = symbol.trim().to_ascii_uppercase();
+    if !matches!(check_index_schema(db_path)?, SchemaCheck::ValidV2) {
+        return Ok(L2AsOfResponse {
+            status: "NO_ORDERBOOK".to_string(),
+            clock_mode: clock_mode.as_str().to_string(),
+            market: norm_mkt,
+            symbol: norm_sym,
+            cursor_ts_ns: cursor_ts_ns.to_string(),
+            max_age_ns: max_age_ns.to_string(),
+            age_ns: None,
+            stale: true,
+            frame: None,
+            available_window_min_ns: None,
+            available_window_max_ns: None,
+            total_frames_for_symbol: 0,
+            message: Some("索引为空，尚无已导入盘口帧。".to_string()),
+        });
+    }
+    let conn = Connection::open(db_path).map_err(|e| format!("open sqlite index: {e}"))?;
+    let ts_col = clock_mode.ts_column();
+    let (min_ts, max_ts, total_frames): (Option<i64>, Option<i64>, i64) = conn
+        .query_row(
+            &format!(
+                "SELECT MIN({ts_col}), MAX({ts_col}), COUNT(*) FROM orderbook_frames WHERE market = ?1 AND symbol = ?2"
+            ),
+            params![norm_mkt, norm_sym],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|e| format!("l2 bounds: {e}"))?;
+
+    if total_frames == 0 {
+        return Ok(L2AsOfResponse {
+            status: "NO_ORDERBOOK".to_string(),
+            clock_mode: clock_mode.as_str().to_string(),
+            market: norm_mkt,
+            symbol: norm_sym,
+            cursor_ts_ns: cursor_ts_ns.to_string(),
+            max_age_ns: max_age_ns.to_string(),
+            age_ns: None,
+            stale: true,
+            frame: None,
+            available_window_min_ns: None,
+            available_window_max_ns: None,
+            total_frames_for_symbol: 0,
+            message: Some("当前标的尚未导入盘口帧。".to_string()),
+        });
+    }
+
+    let sql = format!(
+        "SELECT ts_ns, exch_ts_ns, update_id, best_bid, best_ask, mid, spread, imb5, imb10,
+                bids_json, asks_json, health, source, source_chunk_id
+         FROM orderbook_frames
+         WHERE market = ?1 AND symbol = ?2 AND {ts_col} <= ?3
+         ORDER BY {ts_col} DESC, update_id DESC
+         LIMIT 1"
+    );
+    let rec: Option<L2FrameRecord> = conn
+        .query_row(&sql, params![norm_mkt, norm_sym, cursor_ts_ns], |r| {
+            let bids_str: String = r.get(9)?;
+            let asks_str: String = r.get(10)?;
+            Ok(L2FrameRecord {
+                ts_ns: r.get::<_, i64>(0)?.to_string(),
+                exch_ts_ns: r.get::<_, i64>(1)?.to_string(),
+                update_id: r.get::<_, i64>(2)?.to_string(),
+                best_bid: r.get(3)?,
+                best_ask: r.get(4)?,
+                mid: r.get(5)?,
+                spread: r.get(6)?,
+                imb5: r.get(7)?,
+                imb10: r.get(8)?,
+                bids: serde_json::from_str(&bids_str).unwrap_or_default(),
+                asks: serde_json::from_str(&asks_str).unwrap_or_default(),
+                health: r.get(11)?,
+                source: r.get(12)?,
+                source_chunk_id: r.get(13)?,
+            })
+        })
+        .optional()
+        .map_err(|e| format!("l2 as_of query: {e}"))?;
+
+    match rec {
+        None => Ok(L2AsOfResponse {
+            status: "BEFORE_FIRST_FRAME".to_string(),
+            clock_mode: clock_mode.as_str().to_string(),
+            market: norm_mkt,
+            symbol: norm_sym,
+            cursor_ts_ns: cursor_ts_ns.to_string(),
+            max_age_ns: max_age_ns.to_string(),
+            age_ns: None,
+            stale: true,
+            frame: None,
+            available_window_min_ns: min_ts.map(|v| v.to_string()),
+            available_window_max_ns: max_ts.map(|v| v.to_string()),
+            total_frames_for_symbol: total_frames as usize,
+            message: Some("当前游标早于首帧盘口到达时刻，盘口为空。".to_string()),
+        }),
+        Some(f) => {
+            let f_ts = match clock_mode {
+                ClockMode::StrategyVisible => f.ts_ns.parse::<i64>().unwrap_or(0),
+                ClockMode::ExchangeDiagnostic => f.exch_ts_ns.parse::<i64>().unwrap_or(0),
+            };
+            let age = cursor_ts_ns.saturating_sub(f_ts);
+            let stale = age > max_age_ns || f.health == 0;
+            let status = if f.health == 0 {
+                "GAP_CLEARED"
+            } else if age > max_age_ns {
+                "STALE_OUT_OF_WINDOW"
+            } else {
+                "OK"
+            };
+            let msg = if f.health == 0 {
+                Some("盘口处于断流/失同步状态，已清空旧盘口等待快照接桥。".to_string())
+            } else if age > max_age_ns {
+                Some(format!(
+                    "当前时段无新鲜盘口（最近观测距今 {:.1} 秒，超过鲜度上限）。",
+                    (age as f64) / 1e9
+                ))
+            } else {
+                None
+            };
+            Ok(L2AsOfResponse {
+                status: status.to_string(),
+                clock_mode: clock_mode.as_str().to_string(),
+                market: norm_mkt,
+                symbol: norm_sym,
+                cursor_ts_ns: cursor_ts_ns.to_string(),
+                max_age_ns: max_age_ns.to_string(),
+                age_ns: Some(age.to_string()),
+                stale,
+                frame: if stale { None } else { Some(f) },
+                available_window_min_ns: min_ts.map(|v| v.to_string()),
+                available_window_max_ns: max_ts.map(|v| v.to_string()),
+                total_frames_for_symbol: total_frames as usize,
+                message: msg,
+            })
+        }
+    }
+}
+
+/// Cursor-paginated L2 frames query (supports > 2,000 frames cleanly via `offset`).
+#[allow(clippy::too_many_arguments)]
+pub fn query_l2_frames_paginated(
+    db_path: &Path,
+    market: &str,
+    symbol: &str,
+    start_ns: Option<i64>,
+    end_ns: Option<i64>,
+    clock_mode: ClockMode,
+    visible_cutoff_ns: Option<i64>,
+    limit: usize,
+    offset: usize,
+) -> Result<L2FramesResponse, String> {
+    let t0 = Instant::now();
+    let norm_mkt = normalize_market(market);
+    let norm_sym = symbol.trim().to_ascii_uppercase();
+    let max_rows = limit.clamp(1, 20_000) as i64;
+    let off = offset as i64;
+    if !matches!(check_index_schema(db_path)?, SchemaCheck::ValidV2) {
+        return query_l2_frames(db_path, market, symbol, start_ns, end_ns, clock_mode, visible_cutoff_ns, limit);
+    }
+    let conn = Connection::open(db_path).map_err(|e| format!("open sqlite index: {e}"))?;
+    let ts_col = clock_mode.ts_column();
+    let eff_end = effective_upper_exclusive(end_ns, visible_cutoff_ns);
+    let (min_ts, max_ts, total_frames): (Option<i64>, Option<i64>, i64) = conn
+        .query_row(
+            &format!(
+                "SELECT MIN({ts_col}), MAX({ts_col}), COUNT(*) FROM orderbook_frames
+                 WHERE market = ?1 AND symbol = ?2
+                   AND (?3 IS NULL OR {ts_col} >= ?3)
+                   AND (?4 IS NULL OR {ts_col} < ?4)"
+            ),
+            params![norm_mkt, norm_sym, start_ns, eff_end],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|e| format!("count l2 paginated: {e}"))?;
+
+    let sql = format!(
+        "SELECT ts_ns, exch_ts_ns, update_id, best_bid, best_ask, mid, spread, imb5, imb10,
+                bids_json, asks_json, health, source, source_chunk_id
+         FROM orderbook_frames
+         WHERE market = ?1 AND symbol = ?2
+           AND (?3 IS NULL OR {ts_col} >= ?3)
+           AND (?4 IS NULL OR {ts_col} < ?4)
+         ORDER BY {ts_col} ASC, update_id ASC
+         LIMIT ?5 OFFSET ?6"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| format!("prep l2 paginated: {e}"))?;
+    let rows = stmt
+        .query_map(params![norm_mkt, norm_sym, start_ns, eff_end, max_rows, off], |r| {
+            let bids_str: String = r.get(9)?;
+            let asks_str: String = r.get(10)?;
+            Ok(L2FrameRecord {
+                ts_ns: r.get::<_, i64>(0)?.to_string(),
+                exch_ts_ns: r.get::<_, i64>(1)?.to_string(),
+                update_id: r.get::<_, i64>(2)?.to_string(),
+                best_bid: r.get(3)?,
+                best_ask: r.get(4)?,
+                mid: r.get(5)?,
+                spread: r.get(6)?,
+                imb5: r.get(7)?,
+                imb10: r.get(8)?,
+                bids: serde_json::from_str(&bids_str).unwrap_or_default(),
+                asks: serde_json::from_str(&asks_str).unwrap_or_default(),
+                health: r.get(11)?,
+                source: r.get(12)?,
+                source_chunk_id: r.get(13)?,
+            })
+        })
+        .map_err(|e| format!("run l2 paginated: {e}"))?;
+    let mut frames = Vec::new();
+    for item in rows {
+        frames.push(item.map_err(|e| format!("read l2 paginated: {e}"))?);
+    }
+    Ok(L2FramesResponse {
+        status: if frames.is_empty() { "EMPTY".to_string() } else { "OK".to_string() },
+        clock_mode: clock_mode.as_str().to_string(),
+        market: norm_mkt,
+        symbol: norm_sym,
+        t0_ns: min_ts.unwrap_or(0).to_string(),
+        t1_ns: max_ts.unwrap_or(0).to_string(),
+        visible_cutoff_ns: visible_cutoff_ns.map(|v| v.to_string()),
+        total_frames_in_window: total_frames as usize,
+        returned_frames: frames.len(),
+        query_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        warning: None,
+        frames,
+    })
+}
+
+/// Queries Taker notional flow, big trades (>= threshold USDT), and Top 20 trades strictly <= visible_cutoff_ns.
+#[allow(clippy::too_many_arguments)]
+pub fn query_trade_analytics(
+    db_path: &Path,
+    market: &str,
+    symbol: &str,
+    start_ns: Option<i64>,
+    end_ns: Option<i64>,
+    clock_mode: ClockMode,
+    visible_cutoff_ns: Option<i64>,
+    min_big_notional_usdt: f64,
+) -> Result<TradeAnalyticsResponse, String> {
+    let norm_mkt = normalize_market(market);
+    let norm_sym = symbol.trim().to_ascii_uppercase();
+    if !matches!(check_index_schema(db_path)?, SchemaCheck::ValidV2) {
+        return Ok(TradeAnalyticsResponse {
+            status: "EMPTY".to_string(),
+            clock_mode: clock_mode.as_str().to_string(),
+            market: norm_mkt,
+            symbol: norm_sym,
+            visible_cutoff_ns: visible_cutoff_ns.map(|v| v.to_string()),
+            total_trades: 0,
+            total_volume: 0.0,
+            total_buy_notional: 0.0,
+            total_sell_notional: 0.0,
+            net_taker_notional: 0.0,
+            large_100k_count: 0,
+            large_500k_count: 0,
+            large_1m_count: 0,
+            big_trades: vec![],
+            top_trades: vec![],
+        });
+    }
+    let conn = Connection::open(db_path).map_err(|e| format!("open sqlite index: {e}"))?;
+    let vis_col = clock_mode.ts_column();
+    let eff_end = effective_upper_exclusive(end_ns, visible_cutoff_ns);
+    let sql = format!(
+        "SELECT agg_trade_id, ts_ns, exch_ts_ns, price, qty, buyer_is_maker, source
+         FROM trade_events
+         WHERE market = ?1 AND symbol = ?2
+           AND (?3 IS NULL OR {vis_col} >= ?3)
+           AND (?4 IS NULL OR {vis_col} < ?4)
+         ORDER BY exch_ts_ns ASC, CAST(agg_trade_id AS INTEGER) ASC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| format!("prep trade analytics: {e}"))?;
+    let rows = stmt
+        .query_map(params![norm_mkt, norm_sym, start_ns, eff_end], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, f64>(4)?,
+                r.get::<_, i64>(5)? != 0,
+                r.get::<_, String>(6)?,
+            ))
+        })
+        .map_err(|e| format!("run trade analytics: {e}"))?;
+
+    let mut total_trades = 0usize;
+    let mut total_volume = 0.0f64;
+    let mut total_buy_notional = 0.0f64;
+    let mut total_sell_notional = 0.0f64;
+    let mut large_100k = 0usize;
+    let mut large_500k = 0usize;
+    let mut large_1m = 0usize;
+    let mut big_trades: Vec<BigTradeRecord> = Vec::new();
+    let mut top_candidates: Vec<BigTradeRecord> = Vec::new();
+
+    for row in rows {
+        let (agg_id, ts_ns, exch_ts_ns, price, qty, buyer_is_maker, source) =
+            row.map_err(|e| format!("read analytics row: {e}"))?;
+        let notional = price * qty;
+        total_trades += 1;
+        total_volume += qty;
+        if buyer_is_maker {
+            total_sell_notional += notional;
+        } else {
+            total_buy_notional += notional;
+        }
+        if notional >= 100_000.0 {
+            large_100k += 1;
+        }
+        if notional >= 500_000.0 {
+            large_500k += 1;
+        }
+        if notional >= 1_000_000.0 {
+            large_1m += 1;
+        }
+        let rec = BigTradeRecord {
+            agg_trade_id: agg_id,
+            ts_ns: ts_ns.to_string(),
+            exch_ts_ns: exch_ts_ns.to_string(),
+            price,
+            qty,
+            notional_usdt: notional,
+            buyer_is_maker,
+            source,
+        };
+        if notional >= min_big_notional_usdt && big_trades.len() < 4000 {
+            big_trades.push(rec.clone());
+        }
+        if top_candidates.len() < 20 || notional > top_candidates.last().map(|r| r.notional_usdt).unwrap_or(0.0) {
+            top_candidates.push(rec);
+            top_candidates.sort_by(|a, b| b.notional_usdt.partial_cmp(&a.notional_usdt).unwrap_or(std::cmp::Ordering::Equal));
+            if top_candidates.len() > 20 {
+                top_candidates.truncate(20);
+            }
+        }
+    }
+
+    Ok(TradeAnalyticsResponse {
+        status: if total_trades == 0 { "EMPTY".to_string() } else { "OK".to_string() },
+        clock_mode: clock_mode.as_str().to_string(),
+        market: norm_mkt,
+        symbol: norm_sym,
+        visible_cutoff_ns: visible_cutoff_ns.map(|v| v.to_string()),
+        total_trades,
+        total_volume,
+        total_buy_notional,
+        total_sell_notional,
+        net_taker_notional: total_buy_notional - total_sell_notional,
+        large_100k_count: large_100k,
+        large_500k_count: large_500k,
+        large_1m_count: large_1m,
+        big_trades,
+        top_trades: top_candidates,
+    })
+}
+
+/// Queries observed liquidations (`forceOrder`) strictly <= visible_cutoff_ns, optionally filtered by symbol.
+pub fn query_liquidations(
+    db_path: &Path,
+    market: &str,
+    symbol: Option<&str>,
+    start_ns: Option<i64>,
+    end_ns: Option<i64>,
+    clock_mode: ClockMode,
+    visible_cutoff_ns: Option<i64>,
+    limit: usize,
+) -> Result<LiquidationsResponse, String> {
+    let norm_mkt = normalize_market(market);
+    let norm_sym = symbol
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty() && s != "ALL");
+    if !matches!(check_index_schema(db_path)?, SchemaCheck::ValidV2) {
+        return Ok(LiquidationsResponse {
+            status: "EMPTY".to_string(),
+            clock_mode: clock_mode.as_str().to_string(),
+            market: norm_mkt,
+            symbol: norm_sym,
+            visible_cutoff_ns: visible_cutoff_ns.map(|v| v.to_string()),
+            total_observed: 0,
+            total_notional_usdt: 0.0,
+            symbols_observed: vec![],
+            records: vec![],
+        });
+    }
+    let conn = Connection::open(db_path).map_err(|e| format!("open sqlite index: {e}"))?;
+    let vis_col = clock_mode.ts_column();
+    let eff_end = effective_upper_exclusive(end_ns, visible_cutoff_ns);
+    let max_rows = limit.clamp(1, 500) as i64;
+
+    let mut symbols_observed = Vec::new();
+    {
+        let mut s_stmt = conn
+            .prepare(&format!(
+                "SELECT DISTINCT symbol FROM liquidation_events
+                 WHERE market = ?1
+                   AND (?2 IS NULL OR {vis_col} >= ?2)
+                   AND (?3 IS NULL OR {vis_col} < ?3)
+                 ORDER BY symbol ASC"
+            ))
+            .map_err(|e| format!("liq symbols: {e}"))?;
+        for s in s_stmt
+            .query_map(params![norm_mkt, start_ns, eff_end], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
+            symbols_observed.push(s);
+        }
+    }
+
+    let (total_obs, total_notional): (i64, f64) = conn
+        .query_row(
+            &format!(
+                "SELECT COUNT(*), COALESCE(SUM(notional_usdt), 0.0) FROM liquidation_events
+                 WHERE market = ?1
+                   AND (?2 IS NULL OR symbol = ?2)
+                   AND (?3 IS NULL OR {vis_col} >= ?3)
+                   AND (?4 IS NULL OR {vis_col} < ?4)"
+            ),
+            params![norm_mkt, norm_sym, start_ns, eff_end],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| format!("liq stats: {e}"))?;
+
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT market, symbol, ts_ns, exch_ts_ns, side, price, avg_price, orig_qty, filled_qty, notional_usdt, source
+             FROM liquidation_events
+             WHERE market = ?1
+               AND (?2 IS NULL OR symbol = ?2)
+               AND (?3 IS NULL OR {vis_col} >= ?3)
+               AND (?4 IS NULL OR {vis_col} < ?4)
+             ORDER BY notional_usdt DESC, ts_ns DESC
+             LIMIT ?5"
+        ))
+        .map_err(|e| format!("liq query: {e}"))?;
+    let rows = stmt
+        .query_map(params![norm_mkt, norm_sym, start_ns, eff_end, max_rows], |r| {
+            Ok(LiquidationRecord {
+                market: r.get(0)?,
+                symbol: r.get(1)?,
+                ts_ns: r.get::<_, i64>(2)?.to_string(),
+                exch_ts_ns: r.get::<_, i64>(3)?.to_string(),
+                side: r.get(4)?,
+                price: r.get(5)?,
+                avg_price: r.get(6)?,
+                orig_qty: r.get(7)?,
+                filled_qty: r.get(8)?,
+                notional_usdt: r.get(9)?,
+                source: r.get(10)?,
+            })
+        })
+        .map_err(|e| format!("run liq query: {e}"))?;
+
+    let mut records = Vec::new();
+    for r in rows {
+        records.push(r.map_err(|e| format!("read liq: {e}"))?);
+    }
+
+    Ok(LiquidationsResponse {
+        status: if total_obs == 0 { "EMPTY".to_string() } else { "OK".to_string() },
+        clock_mode: clock_mode.as_str().to_string(),
+        market: norm_mkt,
+        symbol: norm_sym,
+        visible_cutoff_ns: visible_cutoff_ns.map(|v| v.to_string()),
+        total_observed: total_obs as usize,
+        total_notional_usdt: total_notional,
+        symbols_observed,
+        records,
     })
 }

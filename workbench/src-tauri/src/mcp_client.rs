@@ -1,8 +1,9 @@
 //! Persistent stdio MCP subprocess bridge for both Recorder MCP (`binance-data-mcp`)
 //! and Research MCP (`bq_research_mcp.py`), with canonical session-identity pooling,
-//! sanitized error logs, and clean shutdown.
+//! per-session lock isolation (registry lock never held across stdio I/O),
+//! deadline-bounded JSON-RPC ID-matched dispatch, `isError` detection, and sanitized logs.
 //!
-//! Session identity (M-NT4.6 Work Package A):
+//! Session identity (M-NT4.6):
 //! Child processes are strictly keyed by the canonical SHA-256 of
 //! `(server_role, canonical_command, canonical_args, sorted_env)` — NEVER by bare role name
 //! (`"research"` / `"recorder"`). Switching workspaces or data directories immediately
@@ -14,8 +15,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Mutex;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_MCP_TIMEOUT_MS: u64 = 120_000;
+const INIT_TIMEOUT_MS: u64 = 20_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpEndpointConfig {
@@ -37,15 +44,79 @@ struct ManagedChild {
     session_key: String,
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    rx: Receiver<Result<String, String>>,
     next_id: i64,
     negotiated_protocol: String,
 }
 
+impl ManagedChild {
+    fn kill_and_wait(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn read_response_for_id(
+        &mut self,
+        expected_id: i64,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "MCP 请求超时（>{}ms，session={}，id={}）",
+                    timeout.as_millis(),
+                    self.session_key,
+                    expected_id
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match self.rx.recv_timeout(remaining) {
+                Ok(Ok(line)) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                        continue;
+                    };
+                    // Skip server notifications (no `id` field)
+                    let Some(id_val) = val.get("id") else {
+                        continue;
+                    };
+                    let matches = id_val.as_i64() == Some(expected_id)
+                        || id_val.as_str() == Some(&expected_id.to_string());
+                    if matches {
+                        return Ok(val);
+                    }
+                }
+                Ok(Err(eof_or_io)) => {
+                    return Err(format!(
+                        "MCP 服务 {} 流中断: {}",
+                        self.session_key, eof_or_io
+                    ));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(format!(
+                        "MCP 请求超时（>{}ms，session={}，id={}）",
+                        timeout.as_millis(),
+                        self.session_key,
+                        expected_id
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(format!("MCP 服务 {} 已关闭 stdio 通道", self.session_key));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct McpManager {
-    /// Keyed strictly by canonical `session_key` (role + SHA-256 of command/args/env).
-    clients: Mutex<HashMap<String, ManagedChild>>,
+    /// Registry lock is ONLY held for O(1) lookup/insert/remove — NEVER held across stdio I/O!
+    clients: Mutex<HashMap<String, Arc<Mutex<ManagedChild>>>>,
     /// Tracks latest active `session_key` per logical role (`"research"`, `"recorder"`, etc.).
     role_active: Mutex<HashMap<String, String>>,
 }
@@ -64,6 +135,47 @@ pub fn redact_secrets(raw: &str) -> String {
         }
     }
     out
+}
+
+/// Strictly unwraps an MCP `tools/call` response and turns `isError: true` into `Err(...)`
+/// so tool errors NEVER silently fall back to `OK`!
+pub fn unwrap_mcp_tool_result(
+    tool_name: &str,
+    res: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let is_error = res
+        .get("isError")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let extracted = if let Some(sc) = res.get("structuredContent") {
+        sc.clone()
+    } else if let Some(txt) = res.pointer("/content/0/text").and_then(|v| v.as_str()) {
+        serde_json::from_str::<serde_json::Value>(txt)
+            .unwrap_or_else(|_| serde_json::Value::String(txt.to_string()))
+    } else {
+        res.clone()
+    };
+
+    if is_error {
+        let msg = if let Some(s) = extracted.as_str() {
+            s.to_string()
+        } else if let Some(s) = extracted
+            .get("error")
+            .or_else(|| extracted.get("message"))
+            .or_else(|| extracted.get("reason"))
+            .and_then(|v| v.as_str())
+        {
+            s.to_string()
+        } else {
+            extracted.to_string()
+        };
+        return Err(redact_secrets(&format!(
+            "MCP 工具 {tool_name} 返回错误 (isError=true): {msg}"
+        )));
+    }
+
+    Ok(extracted)
 }
 
 fn canonicalize_maybe_path(raw: &str) -> String {
@@ -104,7 +216,6 @@ pub fn compute_session_key(server_role: &str, cfg: &McpEndpointConfig) -> String
         hasher.update(b"\x1f");
         hasher.update(k.as_bytes());
         hasher.update(b"=");
-        // Canonicalize common directory environment variables
         let norm_v = if k.ends_with("_DIR")
             || k.ends_with("_ROOT")
             || k.ends_with("_WORKSPACE")
@@ -128,10 +239,14 @@ impl Drop for McpManager {
 
 impl McpManager {
     pub fn shutdown_all(&self) {
-        if let Ok(mut guard) = self.clients.lock() {
-            for (_k, mut mc) in guard.drain() {
-                let _ = mc.child.kill();
-                let _ = mc.child.wait();
+        let removed: Vec<Arc<Mutex<ManagedChild>>> = self
+            .clients
+            .lock()
+            .map(|mut g| g.drain().map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        for mc_arc in removed {
+            if let Ok(mut mc) = mc_arc.lock() {
+                mc.kill_and_wait();
             }
         }
         if let Ok(mut rg) = self.role_active.lock() {
@@ -141,25 +256,27 @@ impl McpManager {
 
     /// Disconnects either a specific `session_key` or all active sessions matching `server_role`.
     pub fn disconnect(&self, role_or_session_key: &str) -> bool {
-        let mut removed = false;
+        let mut to_kill: Vec<Arc<Mutex<ManagedChild>>> = Vec::new();
         if let Ok(mut guard) = self.clients.lock() {
-            if let Some(mut mc) = guard.remove(role_or_session_key) {
-                let _ = mc.child.kill();
-                let _ = mc.child.wait();
-                removed = true;
+            if let Some(mc) = guard.remove(role_or_session_key) {
+                to_kill.push(mc);
             } else {
                 let keys_to_remove: Vec<String> = guard
-                    .iter()
-                    .filter(|(_, mc)| mc.server_role == role_or_session_key)
-                    .map(|(k, _)| k.clone())
+                    .keys()
+                    .filter(|k| k.starts_with(&format!("{role_or_session_key}:")))
+                    .cloned()
                     .collect();
                 for k in keys_to_remove {
-                    if let Some(mut mc) = guard.remove(&k) {
-                        let _ = mc.child.kill();
-                        let _ = mc.child.wait();
-                        removed = true;
+                    if let Some(mc) = guard.remove(&k) {
+                        to_kill.push(mc);
                     }
                 }
+            }
+        }
+        let removed = !to_kill.is_empty();
+        for mc_arc in to_kill {
+            if let Ok(mut mc) = mc_arc.lock() {
+                mc.kill_and_wait();
             }
         }
         if let Ok(mut rg) = self.role_active.lock() {
@@ -176,33 +293,43 @@ impl McpManager {
             .unwrap_or_default()
     }
 
+    fn remove_session(&self, session_key: &str) {
+        let removed = self.clients.lock().ok().and_then(|mut g| g.remove(session_key));
+        if let Some(mc_arc) = removed {
+            if let Ok(mut mc) = mc_arc.lock() {
+                mc.kill_and_wait();
+            }
+        }
+    }
+
     fn ensure_connected(
         &self,
         server_role: &str,
         cfg: &McpEndpointConfig,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Arc<Mutex<ManagedChild>>), String> {
         let session_key = compute_session_key(server_role, cfg);
 
-        let mut guard = self
+        // Fast path: check registry briefly without holding lock across I/O
+        let existing_arc = self
             .clients
             .lock()
-            .map_err(|_| "MCP mutex poisoned".to_string())?;
+            .map_err(|_| "MCP mutex poisoned".to_string())?
+            .get(&session_key)
+            .cloned();
 
-        // Check if existing child for this exact session_key is still alive
-        if let Some(existing) = guard.get_mut(&session_key) {
-            match existing.child.try_wait() {
-                Ok(None) => return Ok(session_key),
-                _ => {
-                    if let Some(mut dead) = guard.remove(&session_key) {
-                        let _ = dead.child.kill();
-                        let _ = dead.child.wait();
-                    }
-                }
+        if let Some(arc) = existing_arc {
+            let alive = arc
+                .lock()
+                .ok()
+                .map(|mut mc| matches!(mc.child.try_wait(), Ok(None)))
+                .unwrap_or(false);
+            if alive {
+                return Ok((session_key, arc));
             }
+            self.remove_session(&session_key);
         }
 
-        // If this role previously pointed at a DIFFERENT session_key (e.g. switched workspace A -> B),
-        // cleanly terminate the old subprocess for that role so it never leaks or accepts stale calls.
+        // Retire previous session for this logical role if switching workspace/data_root (A -> B isolation)
         let prev_key_for_role = self
             .role_active
             .lock()
@@ -210,10 +337,7 @@ impl McpManager {
             .and_then(|rg| rg.get(server_role).cloned());
         if let Some(old_key) = prev_key_for_role {
             if old_key != session_key {
-                if let Some(mut old_mc) = guard.remove(&old_key) {
-                    let _ = old_mc.child.kill();
-                    let _ = old_mc.child.wait();
-                }
+                self.remove_session(&old_key);
             }
         }
 
@@ -234,22 +358,47 @@ impl McpManager {
             .spawn()
             .map_err(|e| redact_secrets(&format!("启动 MCP {server_role} 失败: {e}")))?;
         let stdin = child.stdin.take().ok_or("Missing child stdin")?;
-        let stdout = BufReader::new(child.stdout.take().ok_or("Missing child stdout")?);
+        let stdout = child.stdout.take().ok_or("Missing child stdout")?;
+
+        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut buf = String::new();
+                match reader.read_line(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx.send(Err("EOF".to_string()));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(buf)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("read_line error: {e}")));
+                        break;
+                    }
+                }
+            }
+        });
 
         let mut mc = ManagedChild {
             server_role: server_role.to_string(),
             session_key: session_key.clone(),
             child,
             stdin,
-            stdout,
+            rx,
             next_id: 1,
             negotiated_protocol: "2025-11-25".to_string(),
         };
 
-        // Initialize handshake
+        // Initialize handshake with deadline
+        let init_id = mc.next_id;
+        mc.next_id += 1;
         let init_req = serde_json::json!({
             "jsonrpc": "2.0",
-            "id": mc.next_id,
+            "id": init_id,
             "method": "initialize",
             "params": {
                 "protocolVersion": "2025-11-25",
@@ -257,17 +406,19 @@ impl McpManager {
                 "capabilities": {}
             }
         });
-        mc.next_id += 1;
         let line = serde_json::to_string(&init_req).map_err(|e| e.to_string())? + "\n";
-        mc.stdin.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-        mc.stdin.flush().map_err(|e| e.to_string())?;
+        if let Err(e) = mc.stdin.write_all(line.as_bytes()).and_then(|_| mc.stdin.flush()) {
+            mc.kill_and_wait();
+            return Err(format!("MCP init write failed: {e}"));
+        }
 
-        let mut resp_buf = String::new();
-        mc.stdout
-            .read_line(&mut resp_buf)
-            .map_err(|e| format!("MCP init read failed: {e}"))?;
-        let init_resp: serde_json::Value =
-            serde_json::from_str(&resp_buf).map_err(|e| format!("Invalid MCP init JSON: {e}"))?;
+        let init_resp = match mc.read_response_for_id(init_id, Duration::from_millis(INIT_TIMEOUT_MS)) {
+            Ok(v) => v,
+            Err(e) => {
+                mc.kill_and_wait();
+                return Err(format!("MCP init failed: {e}"));
+            }
+        };
         if let Some(proto) = init_resp
             .pointer("/result/protocolVersion")
             .and_then(|v| v.as_str())
@@ -278,31 +429,38 @@ impl McpManager {
         // notifications/initialized
         let notif = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
         let nline = serde_json::to_string(&notif).map_err(|e| e.to_string())? + "\n";
-        mc.stdin.write_all(nline.as_bytes()).map_err(|e| e.to_string())?;
-        mc.stdin.flush().map_err(|e| e.to_string())?;
+        if let Err(e) = mc.stdin.write_all(nline.as_bytes()).and_then(|_| mc.stdin.flush()) {
+            mc.kill_and_wait();
+            return Err(format!("MCP initialized notification failed: {e}"));
+        }
 
-        guard.insert(session_key.clone(), mc);
+        let arc = Arc::new(Mutex::new(mc));
+        {
+            let mut guard = self
+                .clients
+                .lock()
+                .map_err(|_| "MCP mutex poisoned".to_string())?;
+            guard.insert(session_key.clone(), arc.clone());
+        }
         if let Ok(mut rg) = self.role_active.lock() {
             rg.insert(server_role.to_string(), session_key.clone());
         }
-        Ok(session_key)
+        Ok((session_key, arc))
     }
 
-    pub fn call_rpc_with_provenance(
+    pub fn call_rpc_with_timeout(
         &self,
         server_role: &str,
         cfg: &McpEndpointConfig,
         method: &str,
         params: serde_json::Value,
+        timeout_ms: u64,
     ) -> Result<(serde_json::Value, McpCallProvenance), String> {
-        let session_key = self.ensure_connected(server_role, cfg)?;
-        let mut guard = self
-            .clients
+        let (session_key, mc_arc) = self.ensure_connected(server_role, cfg)?;
+        let mut mc = mc_arc
             .lock()
-            .map_err(|_| "MCP mutex poisoned".to_string())?;
-        let mc = guard
-            .get_mut(&session_key)
-            .ok_or("MCP client session missing")?;
+            .map_err(|_| "MCP session mutex poisoned".to_string())?;
+
         let req_id = mc.next_id;
         mc.next_id += 1;
         let req = serde_json::json!({
@@ -313,29 +471,22 @@ impl McpManager {
         });
         let raw = serde_json::to_string(&req).map_err(|e| e.to_string())? + "\n";
         if let Err(err) = mc.stdin.write_all(raw.as_bytes()).and_then(|_| mc.stdin.flush()) {
-            if let Some(mut broken) = guard.remove(&session_key) {
-                let _ = broken.child.kill();
-                let _ = broken.child.wait();
-            }
+            mc.kill_and_wait();
+            drop(mc);
+            self.remove_session(&session_key);
             return Err(redact_secrets(&format!("MCP write error: {err}")));
         }
-        let mut line = String::new();
-        if let Err(err) = mc.stdout.read_line(&mut line) {
-            if let Some(mut broken) = guard.remove(&session_key) {
-                let _ = broken.child.kill();
-                let _ = broken.child.wait();
+
+        let resp = match mc.read_response_for_id(req_id, Duration::from_millis(timeout_ms)) {
+            Ok(v) => v,
+            Err(err) => {
+                mc.kill_and_wait();
+                drop(mc);
+                self.remove_session(&session_key);
+                return Err(redact_secrets(&err));
             }
-            return Err(redact_secrets(&format!("MCP read error: {err}")));
-        }
-        if line.trim().is_empty() {
-            if let Some(mut broken) = guard.remove(&session_key) {
-                let _ = broken.child.kill();
-                let _ = broken.child.wait();
-            }
-            return Err(format!("MCP server {session_key} closed stdio stream"));
-        }
-        let resp: serde_json::Value = serde_json::from_str(&line)
-            .map_err(|e| format!("Invalid MCP JSON response: {e}"))?;
+        };
+
         if let Some(err_obj) = resp.get("error") {
             return Err(redact_secrets(&format!("MCP RPC error: {err_obj}")));
         }
@@ -349,6 +500,16 @@ impl McpManager {
             resp.get("result").cloned().unwrap_or(serde_json::Value::Null),
             provenance,
         ))
+    }
+
+    pub fn call_rpc_with_provenance(
+        &self,
+        server_role: &str,
+        cfg: &McpEndpointConfig,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<(serde_json::Value, McpCallProvenance), String> {
+        self.call_rpc_with_timeout(server_role, cfg, method, params, DEFAULT_MCP_TIMEOUT_MS)
     }
 
     pub fn call_rpc(

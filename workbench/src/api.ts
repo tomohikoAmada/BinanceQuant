@@ -1,21 +1,27 @@
 import capabilitiesJson from "./generated/capabilities.json";
 import type {
   AlignedCapabilityManifest,
+  BackgroundTaskSnapshot,
   BenchmarkReport,
+  BigTradeRecord,
   ChartWindowResponse,
   ClockMode,
   DataRootInspection,
   ExportedFileSummary,
   IndexImportSummary,
   IndexInventory,
+  L2AsOfResponse,
   L2FrameRecord,
   L2FramesResponse,
+  LiquidationRecord,
+  LiquidationsResponse,
   RecentTradeRecord,
   RecentTradesResponse,
   ReplayBarPoint,
   ResearchWorkspaceInspection,
   SuiteCatalogEntry,
   ToolchainDiagnostics,
+  TradeAnalyticsResponse,
   TradeKlineBar,
   TradeKlinesResponse,
   WorkbenchConfig,
@@ -63,8 +69,25 @@ export async function pickFilesDialog(title: string, defaultPath?: string): Prom
 }
 
 // ---------------------------------------------------------------------------
-// Browser-mode read-only local real-file store (STRICTLY zero synthetic data!)
-// Used ONLY when the user explicitly imports real local JSONL/CSV files in browser mode.
+// Lossless 64-bit integer JSON parser (prevents IEEE-754 80ns drift on ns timestamps!)
+// Quotes bare integer JSON values with >= 16 digits BEFORE JSON.parse so BigInt stays exact to 1 ns.
+// ---------------------------------------------------------------------------
+export function parseJsonLineLossless(line: string): Record<string, unknown> {
+  // Match `: 1794729600106411696` (outside quotes) and quote it as `"1794729600106411696"`
+  const safe = line.replace(
+    /("(?:[^"\\]|\\.)*"\s*:\s*)(-?\d{16,20})(?=\s*[,}\]])/g,
+    '$1"$2"',
+  );
+  const parsed = JSON.parse(safe);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("JSON line is not an object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+// ---------------------------------------------------------------------------
+// Browser-mode read-only local real-file store (STRICTLY zero synthetic data,
+// 100% aligned with Rust sqlite_index.rs idempotency & causal bucketing!)
 // ---------------------------------------------------------------------------
 interface BrowserQuoteRow {
   market: string;
@@ -91,26 +114,36 @@ interface BrowserTradeRow {
   source: string;
 }
 
+interface BrowserLiqRow extends LiquidationRecord {
+  ts_big: bigint;
+  exch_big: bigint;
+}
+
 const browserStore = {
   files: [] as ExportedFileSummary[],
-  quotes: [] as BrowserQuoteRow[],
+  quotesByKey: new Map<string, BrowserQuoteRow>(),
   tradesByKey: new Map<string, BrowserTradeRow>(),
-  l2Frames: [] as (L2FrameRecord & { market: string; symbol: string; ts_big: bigint; exch_big: bigint })[],
+  l2ByKey: new Map<string, L2FrameRecord & { market: string; symbol: string; ts_big: bigint; exch_big: bigint }>(),
+  liqsByKey: new Map<string, BrowserLiqRow>(),
 };
 
-function normMarket(raw: string | undefined, fallback = "USD_M"): string {
+const browserTasks = new Map<string, { snap: BackgroundTaskSnapshot; canceled: boolean }>();
+let browserTaskSeq = 0;
+
+function normMarket(raw: string | undefined, fallback = "UNKNOWN"): string {
   const s = (raw ?? "").trim().toLowerCase();
   if (!s) return fallback;
-  if (["um_perpetual", "usdm", "usd_m", "usd-m", "futures_usdm", "um"].includes(s)) return "USD_M";
-  if (["cm_perpetual", "coinm", "coin_m", "coin-m", "futures_coinm", "cm"].includes(s)) return "COIN_M";
+  if (["um_perpetual", "usdm", "usd_m", "usd-m", "futures_usdm", "um", "usd_m_perpetual"].includes(s)) return "USD_M";
+  if (["cm_perpetual", "coinm", "coin_m", "coin-m", "futures_coinm", "cm", "coin_m_perpetual"].includes(s)) return "COIN_M";
   if (s === "spot") return "SPOT";
   return s.toUpperCase();
 }
 
-function parseBigIntSafe(v: unknown): bigint | null {
+export function parseBigIntSafe(v: unknown): bigint | null {
   if (typeof v === "bigint") return v;
-  if (typeof v === "number" && Number.isFinite(v)) return BigInt(Math.trunc(v));
   if (typeof v === "string" && /^-?\d+$/.test(v.trim())) return BigInt(v.trim());
+  if (typeof v === "number" && Number.isFinite(v) && Number.isSafeInteger(v)) return BigInt(v);
+  if (typeof v === "number" && Number.isFinite(v)) return BigInt(Math.trunc(v));
   return null;
 }
 
@@ -142,97 +175,189 @@ function calcImb(bids: [number, number][], asks: [number, number][], k: number):
   return b + a > 0 ? (b - a) / (b + a) : 0;
 }
 
-export async function importLocalBrowserFiles(fileList: FileList | File[], append = false): Promise<IndexImportSummary> {
+function healthFromState(stateVal: unknown): number {
+  if (stateVal === undefined || stateVal === null || String(stateVal).trim() === "") return 1;
+  const s = String(stateVal).trim().toUpperCase();
+  return ["LIVE", "SYNCHRONIZED", "HEALTHY", "OK"].includes(s) ? 1 : 0;
+}
+
+export async function importLocalBrowserFiles(
+  fileList: FileList | File[],
+  append = false,
+  onProgress?: (done: number, total: number, stage: string) => void,
+  shouldCancel?: () => boolean,
+): Promise<IndexImportSummary> {
   const t0 = performance.now();
-  if (!append) {
-    browserStore.files = [];
-    browserStore.quotes = [];
-    browserStore.tradesByKey.clear();
-    browserStore.l2Frames = [];
-  }
   const files = Array.from(fileList);
+
+  // Stage into temporary maps first so malformed or canceled import NEVER wipes existing browserStore!
+  const nextQuotes = append ? new Map(browserStore.quotesByKey) : new Map<string, BrowserQuoteRow>();
+  const nextTrades = append ? new Map(browserStore.tradesByKey) : new Map<string, BrowserTradeRow>();
+  const nextL2 = append
+    ? new Map(browserStore.l2ByKey)
+    : new Map<string, L2FrameRecord & { market: string; symbol: string; ts_big: bigint; exch_big: bigint }>();
+  const nextLiqs = append ? new Map(browserStore.liqsByKey) : new Map<string, BrowserLiqRow>();
+  const nextFiles = append ? [...browserStore.files] : ([] as ExportedFileSummary[]);
+
   let quotesInserted = 0;
+  let quotesDeduped = 0;
   let tradesInserted = 0;
   let tradesDeduped = 0;
   let l2Inserted = 0;
+  let l2Deduped = 0;
+  let liqsInserted = 0;
+  let rowsRead = 0;
+  let rowsAccepted = 0;
+  let rowsRejected = 0;
+  let firstErrorLine: number | null = null;
+  let firstErrorDetail: string | null = null;
 
-  for (const file of files) {
+  for (let fi = 0; fi < files.length; fi++) {
+    if (shouldCancel?.()) throw new Error("CANCELED");
+    const file = files[fi];
+    onProgress?.(fi, files.length, `读取并校验 ${file.name}`);
     const text = await file.text();
     const lines = text.split(/\r?\n/);
     const layers = new Set<string>();
     let detectedMarket: string | null = null;
     let detectedSymbol: string | null = null;
-    const fallbackMkt = file.name.toLowerCase().includes("spot") ? "SPOT" : "USD_M";
-    let rowCount = 0;
+    let fileRows = 0;
 
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line || !line.startsWith("{")) continue;
+    for (let li = 0; li < lines.length; li++) {
+      if (li % 4000 === 0 && shouldCancel?.()) throw new Error("CANCELED");
+      const line = lines[li].trim();
+      if (!line) continue;
+      rowsRead += 1;
+      fileRows += 1;
       let obj: Record<string, unknown>;
       try {
-        obj = JSON.parse(line) as Record<string, unknown>;
-      } catch {
+        obj = parseJsonLineLossless(line);
+      } catch (e) {
+        rowsRejected += 1;
+        if (firstErrorLine === null) {
+          firstErrorLine = li + 1;
+          firstErrorDetail = `JSON 解析失败: ${String(e)}`;
+        }
         continue;
       }
-      rowCount += 1;
-      const mkt = normMarket(typeof obj.market === "string" ? obj.market : undefined, fallbackMkt);
-      const sym = (typeof obj.symbol === "string" && obj.symbol.trim() ? obj.symbol.trim().toUpperCase() : "BTCUSDT");
-      detectedMarket ??= mkt;
-      detectedSymbol ??= sym;
+
+      const mkt = normMarket(typeof obj.market === "string" ? obj.market : undefined, detectedMarket ?? "USD_M");
+      const sym =
+        typeof obj.symbol === "string" && obj.symbol.trim()
+          ? obj.symbol.trim().toUpperCase()
+          : "UNKNOWN";
+      if (mkt !== "UNKNOWN") detectedMarket ??= mkt;
+      if (sym !== "UNKNOWN") detectedSymbol ??= sym;
       const src = typeof obj.source === "string" && obj.source.trim() ? obj.source.trim() : "recorder";
       const recType = String(obj.record_type ?? obj.event_type ?? "");
-      const stateStr = String(obj.state ?? "SYNCHRONIZED").toUpperCase();
-      const health = ["LIVE", "SYNCHRONIZED", "HEALTHY", "OK", ""].includes(stateStr) ? 1 : 0;
+      const health = healthFromState(obj.state);
 
       if ((obj.bids && obj.asks) || recType === "OrderBookSnapshotEvent") {
         const ts = parseBigIntSafe(obj.receive_time_utc_ns ?? obj.ts_recv_ns ?? obj.ts_ns);
         const bids = parseLevelsJs(obj.bids);
         const asks = parseLevelsJs(obj.asks);
-        if (ts === null || !bids.length || !asks.length) continue;
-        const exchTs = parseBigIntSafe(obj.event_time_utc_ns ?? obj.ts_event_ns) ?? ts;
+        if (ts === null || !bids.length || !asks.length) {
+          rowsRejected += 1;
+          continue;
+        }
+        const exchTs = parseBigIntSafe(obj.event_time_utc_ns ?? obj.ts_event_ns ?? obj.transaction_time_utc_ns) ?? ts;
         const bestBid = bids[0][0];
         const bestAsk = asks[0][0];
         const mid = parseNumSafe(obj.mid_price ?? obj.mid) ?? 0.5 * (bestBid + bestAsk);
         const spread = parseNumSafe(obj.spread) ?? Math.max(0, bestAsk - bestBid);
         const imb5 = parseNumSafe(obj.top_5_depth_imbalance) ?? calcImb(bids, asks, 5);
         const imb10 = parseNumSafe(obj.top_10_depth_imbalance) ?? calcImb(bids, asks, 10);
-        browserStore.l2Frames.push({
-          market: mkt,
-          symbol: sym,
-          ts_big: ts,
-          exch_big: exchTs,
-          ts_ns: ts.toString(),
-          exch_ts_ns: exchTs.toString(),
-          update_id: String(obj.update_id ?? obj.last_update_id ?? "0"),
-          best_bid: bestBid,
-          best_ask: bestAsk,
-          mid,
-          spread,
-          imb5,
-          imb10,
-          bids,
-          asks,
-          health,
-          source: src,
-          source_chunk_id: String(obj.source_chunk_id ?? ""),
-        });
-        browserStore.quotes.push({ market: mkt, symbol: sym, ts_ns: ts, exch_ts_ns: exchTs, bid: bestBid, ask: bestAsk, mid, health, source: src });
-        l2Inserted += 1;
-        quotesInserted += 1;
+        const uid = String(obj.update_id ?? obj.last_update_id ?? "0");
+        const l2Key = `${mkt}|${sym}|${ts.toString()}|${uid}`;
+        rowsAccepted += 1;
+        if (nextL2.has(l2Key)) {
+          l2Deduped += 1;
+        } else {
+          nextL2.set(l2Key, {
+            market: mkt,
+            symbol: sym,
+            ts_big: ts,
+            exch_big: exchTs,
+            ts_ns: ts.toString(),
+            exch_ts_ns: exchTs.toString(),
+            update_id: uid,
+            best_bid: bestBid,
+            best_ask: bestAsk,
+            mid,
+            spread,
+            imb5,
+            imb10,
+            bids,
+            asks,
+            health,
+            source: src,
+            source_chunk_id: String(obj.source_chunk_id ?? ""),
+          });
+          l2Inserted += 1;
+        }
+        const qKey = `${mkt}|${sym}|${ts.toString()}|${bestBid}|${bestAsk}`;
+        if (nextQuotes.has(qKey)) {
+          quotesDeduped += 1;
+        } else {
+          nextQuotes.set(qKey, { market: mkt, symbol: sym, ts_ns: ts, exch_ts_ns: exchTs, bid: bestBid, ask: bestAsk, mid, health, source: src });
+          quotesInserted += 1;
+        }
         layers.add("l2_orderbook");
         layers.add("bbo_quotes");
-      } else if (recType === "agg_trade" || recType === "AggTradeEvent" || obj.agg_trade_id !== undefined) {
+      } else if (recType === "liquidation" || recType === "LiquidationEvent" || obj.stream === "liquidation") {
+        const ts = parseBigIntSafe(obj.receive_time_utc_ns ?? obj.ts_recv_ns ?? obj.trade_time_utc_ns ?? obj.event_time_utc_ns);
+        if (ts === null) {
+          rowsRejected += 1;
+          continue;
+        }
+        const exchTs =
+          parseBigIntSafe(obj.trade_time_utc_ns ?? obj.event_time_utc_ns ?? obj.ts_event_ns) ??
+          (parseBigIntSafe(obj.trade_time_ms) !== null ? parseBigIntSafe(obj.trade_time_ms)! * 1_000_000n : ts);
+        const side = String(obj.side ?? "UNKNOWN").toUpperCase();
+        const price = parseNumSafe(obj.price) ?? 0;
+        const avgPrice = parseNumSafe(obj.average_price ?? obj.avg_price) || price;
+        const origQty = parseNumSafe(obj.original_quantity ?? obj.orig_qty ?? obj.quantity) ?? 0;
+        const filledQty = parseNumSafe(obj.accumulated_filled_quantity ?? obj.last_filled_quantity ?? obj.filled_qty ?? obj.quantity) ?? origQty;
+        const notional = Math.abs(avgPrice * filledQty);
+        const lKey = `${mkt}|${sym}|${ts.toString()}|${side}|${price}|${origQty}`;
+        rowsAccepted += 1;
+        if (!nextLiqs.has(lKey)) {
+          nextLiqs.set(lKey, {
+            market: mkt,
+            symbol: sym,
+            ts_ns: ts.toString(),
+            exch_ts_ns: exchTs.toString(),
+            ts_big: ts,
+            exch_big: exchTs,
+            side,
+            price,
+            avg_price: avgPrice,
+            orig_qty: origQty,
+            filled_qty: filledQty,
+            notional_usdt: notional,
+            source: src,
+          });
+          liqsInserted += 1;
+        }
+        layers.add("liquidations");
+      } else if (recType === "agg_trade" || recType === "AggTradeEvent" || obj.agg_trade_id !== undefined || obj.aggregate_trade_id !== undefined) {
         const ts = parseBigIntSafe(obj.receive_time_utc_ns ?? obj.ts_recv_ns ?? obj.trade_time_utc_ns ?? obj.ts_event_ns);
         const price = parseNumSafe(obj.price);
         const qty = parseNumSafe(obj.quantity ?? obj.qty);
-        if (ts === null || price === null || qty === null) continue;
-        const exchTs = parseBigIntSafe(obj.trade_time_utc_ns ?? obj.ts_event_ns) ?? ts;
-        const aggId = String(obj.agg_trade_id ?? `${ts}_${rowCount}`);
+        if (ts === null || price === null || qty === null) {
+          rowsRejected += 1;
+          continue;
+        }
+        const exchTs =
+          parseBigIntSafe(obj.trade_time_utc_ns ?? obj.trade_time_ns ?? obj.ts_event_ns ?? obj.event_time_utc_ns) ??
+          (parseBigIntSafe(obj.trade_time_ms) !== null ? parseBigIntSafe(obj.trade_time_ms)! * 1_000_000n : ts);
+        const aggId = String(obj.agg_trade_id ?? obj.aggregate_trade_id ?? `${ts}_${rowsRead}`);
         const dedupKey = `${mkt}|${sym}|${aggId}`;
-        if (browserStore.tradesByKey.has(dedupKey)) {
+        rowsAccepted += 1;
+        if (nextTrades.has(dedupKey)) {
           tradesDeduped += 1;
         } else {
-          browserStore.tradesByKey.set(dedupKey, {
+          nextTrades.set(dedupKey, {
             market: mkt,
             symbol: sym,
             agg_trade_id: aggId,
@@ -248,49 +373,127 @@ export async function importLocalBrowserFiles(fileList: FileList | File[], appen
         }
         layers.add("trades");
         layers.add("trade_klines");
-      } else if (recType === "BookTickerEvent" || (obj.best_bid !== undefined && obj.best_ask !== undefined)) {
+      } else if (
+        recType === "BookTickerEvent" ||
+        recType === "book_ticker" ||
+        obj.stream === "book_ticker" ||
+        (obj.best_bid_price !== undefined && obj.best_ask_price !== undefined) ||
+        (obj.best_bid !== undefined && obj.best_ask !== undefined) ||
+        (obj.bid_price !== undefined && obj.ask_price !== undefined)
+      ) {
         const ts = parseBigIntSafe(obj.receive_time_utc_ns ?? obj.ts_recv_ns ?? obj.ts_ns);
-        const bid = parseNumSafe(obj.best_bid ?? obj.bid_price);
-        const ask = parseNumSafe(obj.best_ask ?? obj.ask_price);
-        if (ts === null || bid === null || ask === null) continue;
-        const exchTs = parseBigIntSafe(obj.event_time_utc_ns ?? obj.ts_event_ns) ?? ts;
+        const bid = parseNumSafe(obj.best_bid_price ?? obj.best_bid ?? obj.bid_price);
+        const ask = parseNumSafe(obj.best_ask_price ?? obj.best_ask ?? obj.ask_price);
+        if (ts === null || bid === null || ask === null) {
+          rowsRejected += 1;
+          continue;
+        }
+        const exchTs =
+          parseBigIntSafe(obj.event_time_utc_ns ?? obj.exchange_event_time_ns ?? obj.ts_event_ns) ??
+          (parseBigIntSafe(obj.exchange_event_time_ms) !== null ? parseBigIntSafe(obj.exchange_event_time_ms)! * 1_000_000n : ts);
         const mid = parseNumSafe(obj.mid_price ?? obj.mid) ?? 0.5 * (bid + ask);
-        browserStore.quotes.push({ market: mkt, symbol: sym, ts_ns: ts, exch_ts_ns: exchTs, bid, ask, mid, health, source: src });
-        quotesInserted += 1;
+        const qKey = `${mkt}|${sym}|${ts.toString()}|${bid}|${ask}`;
+        rowsAccepted += 1;
+        if (nextQuotes.has(qKey)) {
+          quotesDeduped += 1;
+        } else {
+          nextQuotes.set(qKey, { market: mkt, symbol: sym, ts_ns: ts, exch_ts_ns: exchTs, bid, ask, mid, health, source: src });
+          quotesInserted += 1;
+        }
         layers.add("bbo_quotes");
+      } else {
+        rowsRejected += 1;
+        if (firstErrorLine === null) {
+          firstErrorLine = li + 1;
+          firstErrorDetail = `不支持的记录类型: ${recType}`;
+        }
       }
     }
 
-    browserStore.files.push({
-      file_path: file.name,
-      file_name: file.name,
-      format: file.name.endsWith(".csv") ? "csv" : "jsonl",
-      size_bytes: file.size,
-      sha256: "browser-file-api",
-      available_layers: Array.from(layers),
-      market: detectedMarket,
-      symbol: detectedSymbol,
-      row_count_estimate: rowCount,
-    });
+    if (fileRows > 0 && layers.size > 0) {
+      nextFiles.push({
+        file_path: file.name,
+        file_name: file.name,
+        format: file.name.endsWith(".csv") ? "csv" : "jsonl",
+        size_bytes: file.size,
+        sha256: `browser_local_${file.size}`,
+        available_layers: Array.from(layers).sort(),
+        market: detectedMarket,
+        symbol: detectedSymbol,
+        row_count_estimate: fileRows,
+      });
+    }
   }
 
-  browserStore.quotes.sort((a, b) => (a.ts_ns < b.ts_ns ? -1 : a.ts_ns > b.ts_ns ? 1 : 0));
-  browserStore.l2Frames.sort((a, b) => (a.ts_big < b.ts_big ? -1 : a.ts_big > b.ts_big ? 1 : 0));
+  // Non-wiping safety: if zero valid rows accepted and rejections occurred, preserve existing store!
+  if (rowsAccepted === 0 && rowsRejected > 0) {
+    const hadExisting =
+      browserStore.l2ByKey.size > 0 || browserStore.tradesByKey.size > 0 || browserStore.quotesByKey.size > 0;
+    return {
+      status: hadExisting ? "REJECTED_PRESERVED_EXISTING" : "REJECTED_NO_VALID_ROWS",
+      index_path: "browser://local-imported-files",
+      schema_version: "2",
+      files_imported: files.map((f) => f.name),
+      quotes_inserted: 0,
+      quotes_deduplicated: 0,
+      trades_inserted: 0,
+      trades_deduplicated: 0,
+      l2_frames_inserted: 0,
+      l2_frames_deduplicated: 0,
+      liquidations_inserted: 0,
+      rows_read: rowsRead,
+      rows_accepted: 0,
+      rows_rejected: rowsRejected,
+      conflicts_detected: 0,
+      first_error_line: firstErrorLine,
+      first_error_detail: firstErrorDetail,
+      markets: [],
+      symbols: [],
+      elapsed_ms: performance.now() - t0,
+    };
+  }
 
-  const mkts = Array.from(new Set([...browserStore.quotes.map((q) => q.market), ...Array.from(browserStore.tradesByKey.values()).map((t) => t.market)])).sort();
-  const syms = Array.from(new Set([...browserStore.quotes.map((q) => q.symbol), ...Array.from(browserStore.tradesByKey.values()).map((t) => t.symbol)])).sort();
+  browserStore.quotesByKey = nextQuotes;
+  browserStore.tradesByKey = nextTrades;
+  browserStore.l2ByKey = nextL2;
+  browserStore.liqsByKey = nextLiqs;
+  browserStore.files = nextFiles;
+
+  const mkts = new Set<string>();
+  const syms = new Set<string>();
+  for (const q of browserStore.quotesByKey.values()) {
+    mkts.add(q.market);
+    syms.add(q.symbol);
+  }
+  for (const t of browserStore.tradesByKey.values()) {
+    mkts.add(t.market);
+    syms.add(t.symbol);
+  }
+  for (const f of browserStore.l2ByKey.values()) {
+    mkts.add(f.market);
+    syms.add(f.symbol);
+  }
 
   return {
-    status: "OK",
-    index_path: "browser://in-memory-real-file-index",
+    status: rowsRejected > 0 ? "OK_WITH_WARNINGS" : "OK",
+    index_path: "browser://local-imported-files",
     schema_version: "2",
     files_imported: files.map((f) => f.name),
     quotes_inserted: quotesInserted,
+    quotes_deduplicated: quotesDeduped,
     trades_inserted: tradesInserted,
     trades_deduplicated: tradesDeduped,
     l2_frames_inserted: l2Inserted,
-    markets: mkts,
-    symbols: syms,
+    l2_frames_deduplicated: l2Deduped,
+    liquidations_inserted: liqsInserted,
+    rows_read: rowsRead,
+    rows_accepted: rowsAccepted,
+    rows_rejected: rowsRejected,
+    conflicts_detected: 0,
+    first_error_line: firstErrorLine,
+    first_error_detail: firstErrorDetail,
+    markets: Array.from(mkts).sort(),
+    symbols: Array.from(syms).sort(),
     elapsed_ms: performance.now() - t0,
   };
 }
@@ -300,42 +503,34 @@ export async function getInitialConfig(): Promise<WorkbenchConfig> {
     return tauriInvoke<WorkbenchConfig>("get_initial_config");
   }
   return {
-    default_data_root: "",
-    default_workspace_root: "",
+    default_data_root: "（浏览器预览模式：请点击下方“导入本地真实 JSONL 文件”）",
+    default_workspace_root: "（浏览器预览模式仅支持只读真实文件查看）",
     default_recorder_bin: "binance-data-mcp",
     default_python_bin: "python3",
     default_research_script: "scripts/bq_research_mcp.py",
-    python_resolved_from: "browser_unconnected",
-    recorder_resolved_from: "browser_unconnected",
-    app_cache_dir: "browser://none",
-    benchmarks_dir: "browser://none",
-    platform: "browser-readonly",
+    python_resolved_from: "browser_preview_no_shell",
+    recorder_resolved_from: "browser_preview_no_shell",
+    app_cache_dir: "browser://cache",
+    benchmarks_dir: "browser://benchmarks",
+    platform: "browser",
   };
 }
 
-export async function diagnoseToolchain(
-  pythonBin?: string,
-  recorderBin?: string,
-  researchScript?: string,
-): Promise<ToolchainDiagnostics> {
+export async function diagnoseToolchain(): Promise<ToolchainDiagnostics> {
   if (isTauriRuntime()) {
-    return tauriInvoke<ToolchainDiagnostics>("diagnose_toolchain", {
-      pythonBin: pythonBin ?? null,
-      recorderBin: recorderBin ?? null,
-      researchScript: researchScript ?? null,
-    });
+    return tauriInvoke<ToolchainDiagnostics>("diagnose_toolchain");
   }
   return {
     ok: false,
-    platform: "browser-readonly",
+    platform: "browser",
     items: [
       {
-        name: "桌面运行时",
+        name: "Tauri 桌面运行环境",
         ok: false,
         resolved_path: "browser",
-        resolved_from: "web",
-        detail: "当前运行在纯浏览器只读模式，未连接桌面 Tauri 后端与本地 MCP 进程。",
-        remediation: "如需浏览本地 Recorder 目录或调用 MCP，请启动 Tauri 桌面端；在浏览器中可直接点击“导入本地真实文件”加载导出的 JSONL。",
+        resolved_from: "browser",
+        detail: "当前运行在浏览器预览模式，无法直接启动本地 MCP 子进程或访问磁盘目录。",
+        remediation: "请启动打包后的 macOS / Windows 桌面客户端以启用完整本地目录与双 MCP 功能。",
       },
     ],
   };
@@ -352,18 +547,18 @@ export async function inspectDataRoot(path: string, offline: boolean): Promise<D
   if (isTauriRuntime()) {
     return tauriInvoke<DataRootInspection>("inspect_data_root", { path, offline });
   }
-  // Strictly honest empty/unconnected state — NEVER fabricate verified=2 or synthetic partitions!
+  const hasFiles = browserStore.files.length > 0;
   return {
-    status: browserStore.files.length > 0 ? "OK" : "EMPTY",
-    root_path: path || "（纯浏览器模式：未挂载本地目录）",
-    recorder_root: "",
-    source_kind: browserStore.files.length > 0 ? "browser_local_files" : "browser_unconnected",
+    status: hasFiles ? "OK" : "EMPTY",
+    root_path: path,
+    recorder_root: path,
+    source_kind: hasFiles ? "browser_local_files" : "empty",
     revision_id: null,
     manifest_sha256: null,
     manifest_sha_verified: false,
-    markets: Array.from(new Set(browserStore.files.map((f) => f.market).filter(Boolean) as string[])),
-    symbols: Array.from(new Set(browserStore.files.map((f) => f.symbol).filter(Boolean) as string[])),
-    streams: [],
+    markets: Array.from(new Set(browserStore.files.map((f) => f.market).filter((x): x is string => Boolean(x)))),
+    symbols: Array.from(new Set(browserStore.files.map((f) => f.symbol).filter((x): x is string => Boolean(x)))),
+    streams: Array.from(new Set(browserStore.files.flatMap((f) => f.available_layers))),
     partitions_total: 0,
     indexed_chunks_total: 0,
     locally_cached_raw_total: 0,
@@ -374,15 +569,21 @@ export async function inspectDataRoot(path: string, offline: boolean): Promise<D
     corrupted_chunks_total: 0,
     unknown_digest_chunks_total: 0,
     partial_files_ignored: 0,
-    disk_usage: { recorder_bytes: 0, vision_bytes: 0, rest_cache_bytes: 0, results_bytes: 0, jobs_bytes: 0, partial_files_count: 0 },
+    disk_usage: {
+      recorder_bytes: 0,
+      vision_bytes: 0,
+      rest_cache_bytes: 0,
+      results_bytes: browserStore.files.reduce((acc, f) => acc + f.size_bytes, 0),
+      jobs_bytes: 0,
+      partial_files_count: 0,
+    },
     partitions: [],
     chunks_sample: [],
     exported_files: browserStore.files,
     remote_paths_blocked_offline: 0,
-    next_action:
-      browserStore.files.length > 0
-        ? `已通过浏览器导入 ${browserStore.files.length} 个本地真实行情文件，可切换到“行情回放”查看。`
-        : "当前为纯浏览器模式（无伪造预览数据）。请启动桌面端打开本地行情目录，或点击“导入导出文件”选择真实 JSONL 文件。",
+    next_action: hasFiles
+      ? "已导入真实本地行情文件，可直接前往“行情总览”或“行情回放”页面查看。"
+      : "当前尚未导入真实数据。请点击“导入真实行情文件”选择本地 Recorder 导出的 JSONL / CSV 文件。",
   };
 }
 
@@ -392,8 +593,8 @@ export async function inspectResearchWorkspace(path: string): Promise<ResearchWo
   }
   return {
     status: "EMPTY",
-    workspace_root: path || "（未连接本地研究目录）",
-    experiments_root: "",
+    workspace_root: path,
+    experiments_root: path,
     active_experiment_id: null,
     active_revision: 0,
     datasets_count: 0,
@@ -419,7 +620,7 @@ export async function importRealFilesToIndex(params: {
   appendExisting?: boolean;
 }): Promise<IndexImportSummary> {
   if (!isTauriRuntime()) {
-    throw new Error("桌面路径导入仅在 Tauri 运行时可用，浏览器请使用文件选择器导入。");
+    throw new Error("浏览器预览模式请使用文件选择器调用 importLocalBrowserFiles。");
   }
   return tauriInvoke<IndexImportSummary>("import_real_files_to_index", {
     dataRoot: params.dataRoot,
@@ -431,34 +632,203 @@ export async function importRealFilesToIndex(params: {
   });
 }
 
+export async function startImportTask(params: {
+  dataRoot: string;
+  revisionId: string | null;
+  filePaths: string[];
+  marketOverride?: string | null;
+  symbolOverride?: string | null;
+  appendExisting?: boolean;
+}): Promise<BackgroundTaskSnapshot> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<BackgroundTaskSnapshot>("start_import_task", {
+      dataRoot: params.dataRoot,
+      revisionId: params.revisionId,
+      filePaths: params.filePaths,
+      marketOverride: params.marketOverride ?? null,
+      symbolOverride: params.symbolOverride ?? null,
+      appendExisting: params.appendExisting ?? false,
+    });
+  }
+  throw new Error("浏览器模式请使用 startBrowserImportTask。");
+}
+
+export function startBrowserImportTask(
+  files: FileList | File[],
+  append: boolean,
+  onDone: (sum: IndexImportSummary | null, err: string | null) => void,
+): BackgroundTaskSnapshot {
+  browserTaskSeq += 1;
+  const now = Date.now();
+  const id = `browser-task-${now}-${browserTaskSeq}`;
+  const fileArr = Array.from(files);
+  const snap: BackgroundTaskSnapshot = {
+    id,
+    provider: "local_rust",
+    provider_job_id: null,
+    operation: "导入本地真实行情文件",
+    scope: `${fileArr.length} 个文件`,
+    sequence: 1,
+    stage: "已排队",
+    state: "running",
+    completed: 0,
+    total: fileArr.length,
+    unit: "files",
+    started_at_ms: now,
+    updated_at_ms: now,
+    error: null,
+    result_ref: null,
+    cancel_capability: "cooperative",
+  };
+  const entry = { snap, canceled: false };
+  browserTasks.set(id, entry);
+
+  void importLocalBrowserFiles(
+    fileArr,
+    append,
+    (done, total, stage) => {
+      entry.snap.completed = done;
+      entry.snap.total = total;
+      entry.snap.stage = stage;
+      entry.snap.sequence += 1;
+      entry.snap.updated_at_ms = Date.now();
+    },
+    () => entry.canceled,
+  )
+    .then((sum) => {
+      if (entry.canceled) {
+        entry.snap.state = "canceled";
+        entry.snap.stage = "已取消，原数据未受影响";
+        entry.snap.sequence += 1;
+        entry.snap.updated_at_ms = Date.now();
+        onDone(null, "CANCELED");
+        return;
+      }
+      if (sum.status.startsWith("REJECTED")) {
+        entry.snap.state = "failed";
+        entry.snap.stage = "导入被拒绝（已保留原数据）";
+        entry.snap.error = sum.first_error_detail ?? sum.status;
+        entry.snap.sequence += 1;
+        entry.snap.updated_at_ms = Date.now();
+        onDone(sum, entry.snap.error);
+        return;
+      }
+      entry.snap.state = "completed";
+      entry.snap.stage = "导入完成";
+      entry.snap.completed = fileArr.length;
+      entry.snap.result_ref = sum as unknown as Record<string, unknown>;
+      entry.snap.sequence += 1;
+      entry.snap.updated_at_ms = Date.now();
+      onDone(sum, null);
+    })
+    .catch((err) => {
+      if (String(err).includes("CANCELED") || entry.canceled) {
+        entry.snap.state = "canceled";
+        entry.snap.stage = "已停止并清理临时数据";
+      } else {
+        entry.snap.state = "failed";
+        entry.snap.stage = "导入失败";
+        entry.snap.error = String(err);
+      }
+      entry.snap.sequence += 1;
+      entry.snap.updated_at_ms = Date.now();
+      onDone(null, String(err));
+    });
+
+  return { ...snap };
+}
+
+export async function startScanTask(path: string, offline: boolean): Promise<BackgroundTaskSnapshot> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<BackgroundTaskSnapshot>("start_scan_task", { path, offline });
+  }
+  browserTaskSeq += 1;
+  const now = Date.now();
+  return {
+    id: `browser-scan-${now}-${browserTaskSeq}`,
+    provider: "local_rust",
+    provider_job_id: null,
+    operation: "扫描本地目录",
+    scope: path,
+    sequence: 1,
+    stage: "已完成",
+    state: "completed",
+    completed: 1,
+    total: 1,
+    unit: "dirs",
+    started_at_ms: now,
+    updated_at_ms: now,
+    error: null,
+    result_ref: null,
+    cancel_capability: "none",
+  };
+}
+
+export async function getBackgroundTasks(): Promise<BackgroundTaskSnapshot[]> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<BackgroundTaskSnapshot[]>("get_background_tasks");
+  }
+  return Array.from(browserTasks.values())
+    .map((e) => ({ ...e.snap }))
+    .sort((a, b) => b.started_at_ms - a.started_at_ms);
+}
+
+export async function cancelBackgroundTask(taskId: string): Promise<BackgroundTaskSnapshot | null> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<BackgroundTaskSnapshot | null>("cancel_background_task", { taskId });
+  }
+  const entry = browserTasks.get(taskId);
+  if (!entry) return null;
+  entry.canceled = true;
+  if (!["completed", "failed", "canceled"].includes(entry.snap.state)) {
+    entry.snap.state = "cancel_requested";
+    entry.snap.stage = "正在停止…";
+    entry.snap.sequence += 1;
+    entry.snap.updated_at_ms = Date.now();
+  }
+  return { ...entry.snap };
+}
+
 export async function inspectIndexInventory(dataRoot: string, revisionId: string | null): Promise<IndexInventory> {
   if (isTauriRuntime()) {
     return tauriInvoke<IndexInventory>("inspect_index_inventory", { dataRoot, revisionId });
   }
-  const allTs: bigint[] = [
-    ...browserStore.quotes.map((q) => q.ts_ns),
-    ...Array.from(browserStore.tradesByKey.values()).map((t) => t.ts_ns),
-  ];
+  const mkts = new Set<string>();
+  const syms = new Set<string>();
   let minTs: bigint | null = null;
   let maxTs: bigint | null = null;
-  for (const t of allTs) {
+  const pushTs = (t: bigint) => {
     if (minTs === null || t < minTs) minTs = t;
     if (maxTs === null || t > maxTs) maxTs = t;
+  };
+  for (const q of browserStore.quotesByKey.values()) {
+    mkts.add(q.market);
+    syms.add(q.symbol);
+    pushTs(q.ts_ns);
   }
-  const mkts = Array.from(new Set([...browserStore.quotes.map((q) => q.market), ...Array.from(browserStore.tradesByKey.values()).map((t) => t.market)])).sort();
-  const syms = Array.from(new Set([...browserStore.quotes.map((q) => q.symbol), ...Array.from(browserStore.tradesByKey.values()).map((t) => t.symbol)])).sort();
-  const total = browserStore.quotes.length + browserStore.tradesByKey.size + browserStore.l2Frames.length;
+  for (const t of browserStore.tradesByKey.values()) {
+    mkts.add(t.market);
+    syms.add(t.symbol);
+    pushTs(t.ts_ns);
+  }
+  for (const f of browserStore.l2ByKey.values()) {
+    mkts.add(f.market);
+    syms.add(f.symbol);
+    pushTs(f.ts_big);
+  }
+  const hasAny =
+    browserStore.quotesByKey.size + browserStore.tradesByKey.size + browserStore.l2ByKey.size > 0;
   return {
-    status: total > 0 ? "OK" : "EMPTY",
-    index_path: "browser://in-memory-real-file-index",
-    schema_version: "2",
-    markets: mkts,
-    symbols: syms,
-    quotes_count: browserStore.quotes.length,
+    status: hasAny ? "OK" : "EMPTY",
+    index_path: "browser://local-imported-files",
+    schema_version: hasAny ? "2" : null,
+    markets: Array.from(mkts).sort(),
+    symbols: Array.from(syms).sort(),
+    quotes_count: browserStore.quotesByKey.size,
     trades_count: browserStore.tradesByKey.size,
-    l2_frames_count: browserStore.l2Frames.length,
-    min_ts_ns: minTs ? minTs.toString() : null,
-    max_ts_ns: maxTs ? maxTs.toString() : null,
+    l2_frames_count: browserStore.l2ByKey.size,
+    min_ts_ns: minTs !== null ? (minTs as bigint).toString() : null,
+    max_ts_ns: maxTs !== null ? (maxTs as bigint).toString() : null,
     warning: null,
   };
 }
@@ -495,7 +865,7 @@ export async function queryChartWindow(params: {
   const cutBig = parseBigIntSafe(params.visibleCutoffNs);
   const getTs = (q: BrowserQuoteRow) => (params.clockMode === "exchange_diagnostic" ? q.exch_ts_ns : q.ts_ns);
 
-  const filtered = browserStore.quotes
+  const filtered = Array.from(browserStore.quotesByKey.values())
     .filter((q) => {
       if (q.market !== mkt || q.symbol !== sym) return false;
       const ts = getTs(q);
@@ -639,48 +1009,78 @@ export async function queryTradeKlines(params: {
   const sBig = parseBigIntSafe(params.startNs);
   const eBig = parseBigIntSafe(params.endNs);
   const cutBig = parseBigIntSafe(params.visibleCutoffNs);
-  const getTs = (t: BrowserTradeRow) => (params.clockMode === "exchange_diagnostic" ? t.exch_ts_ns : t.ts_ns);
+  const getVisTs = (t: BrowserTradeRow) => (params.clockMode === "exchange_diagnostic" ? t.exch_ts_ns : t.ts_ns);
 
+  // P0 Causal Separation:
+  // Filter visibility strictly by visible clock (receive_ts <= T),
+  // bucket natural candles by EXCHANGE trade time (exch_ts_ns) and order by (exch_ts_ns, agg_trade_id)!
   const trades = Array.from(browserStore.tradesByKey.values())
     .filter((tr) => {
       if (tr.market !== mkt || tr.symbol !== sym) return false;
-      const ts = getTs(tr);
-      if (sBig !== null && ts < sBig) return false;
-      if (eBig !== null && ts >= eBig) return false;
-      if (cutBig !== null && ts > cutBig) return false;
+      const vts = getVisTs(tr);
+      if (sBig !== null && vts < sBig) return false;
+      if (eBig !== null && vts >= eBig) return false;
+      if (cutBig !== null && vts > cutBig) return false;
       return true;
     })
     .sort((a, b) => {
-      const ta = getTs(a);
-      const tb = getTs(b);
-      if (ta !== tb) return ta < tb ? -1 : 1;
+      if (a.exch_ts_ns !== b.exch_ts_ns) return a.exch_ts_ns < b.exch_ts_ns ? -1 : 1;
+      const ai = parseBigIntSafe(a.agg_trade_id);
+      const bi = parseBigIntSafe(b.agg_trade_id);
+      if (ai !== null && bi !== null && ai !== bi) return ai < bi ? -1 : 1;
       return a.agg_trade_id.localeCompare(b.agg_trade_id);
     });
 
-  const byBar = new Map<bigint, TradeKlineBar>();
+  interface Acc {
+    openTs: bigint;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+    buyVolume: number;
+    sellVolume: number;
+    buyNotional: number;
+    sellNotional: number;
+    pvSum: number;
+    count: number;
+    health: number;
+    maxRecvTs: bigint;
+    source: string;
+  }
+
+  const byBar = new Map<bigint, Acc>();
   let totalVol = 0;
+  let minVis: bigint | null = null;
+  let maxVis: bigint | null = null;
   for (const tr of trades) {
-    const ts = getTs(tr);
-    const openTs = (ts / barNs) * barNs;
-    const closeTs = openTs + barNs;
+    const vts = getVisTs(tr);
+    if (minVis === null || vts < minVis) minVis = vts;
+    if (maxVis === null || vts > maxVis) maxVis = vts;
+    const openTs = (tr.exch_ts_ns / barNs) * barNs;
+    const notional = tr.price * tr.qty;
     totalVol += tr.qty;
     const bv = tr.buyer_is_maker ? 0 : tr.qty;
     const sv = tr.buyer_is_maker ? tr.qty : 0;
+    const bn = tr.buyer_is_maker ? 0 : notional;
+    const sn = tr.buyer_is_maker ? notional : 0;
     const cur = byBar.get(openTs);
     if (!cur) {
       byBar.set(openTs, {
-        open_ts_ns: openTs.toString(),
-        close_ts_ns: closeTs.toString(),
+        openTs,
         open: tr.price,
         high: tr.price,
         low: tr.price,
         close: tr.price,
         volume: tr.qty,
-        buy_volume: bv,
-        sell_volume: sv,
-        trade_count: 1,
-        is_forming: cutBig !== null ? closeTs > cutBig + 1n : false,
+        buyVolume: bv,
+        sellVolume: sv,
+        buyNotional: bn,
+        sellNotional: sn,
+        pvSum: notional,
+        count: 1,
         health: tr.health,
+        maxRecvTs: tr.ts_ns,
         source: tr.source,
       });
     } else {
@@ -688,15 +1088,45 @@ export async function queryTradeKlines(params: {
       if (tr.price < cur.low) cur.low = tr.price;
       cur.close = tr.price;
       cur.volume += tr.qty;
-      cur.buy_volume += bv;
-      cur.sell_volume += sv;
-      cur.trade_count += 1;
+      cur.buyVolume += bv;
+      cur.sellVolume += sv;
+      cur.buyNotional += bn;
+      cur.sellNotional += sn;
+      cur.pvSum += notional;
+      cur.count += 1;
       if (tr.health < cur.health) cur.health = tr.health;
+      if (tr.ts_ns > cur.maxRecvTs) cur.maxRecvTs = tr.ts_ns;
     }
   }
-  const bars = Array.from(byBar.entries())
+
+  const bars: TradeKlineBar[] = Array.from(byBar.entries())
     .sort((a, b) => (a[0] < b[0] ? -1 : 1))
-    .map(([, b]) => b);
+    .map(([, acc]) => {
+      const closeTs = acc.openTs + barNs;
+      const isForming = cutBig !== null ? closeTs > cutBig : false;
+      const lateRevision = !isForming && acc.maxRecvTs >= closeTs;
+      const barStatus = isForming ? "forming" : lateRevision ? "late_revision" : "closed";
+      return {
+        open_ts_ns: acc.openTs.toString(),
+        close_ts_ns: closeTs.toString(),
+        open: acc.open,
+        high: acc.high,
+        low: acc.low,
+        close: acc.close,
+        volume: acc.volume,
+        buy_volume: acc.buyVolume,
+        sell_volume: acc.sellVolume,
+        buy_notional: acc.buyNotional,
+        sell_notional: acc.sellNotional,
+        vwap: acc.volume > 0 ? acc.pvSum / acc.volume : acc.close,
+        trade_count: acc.count,
+        is_forming: isForming,
+        late_revision: lateRevision,
+        bar_status: barStatus,
+        health: acc.health,
+        source: acc.source,
+      };
+    });
 
   return {
     status: bars.length ? "OK" : "EMPTY",
@@ -705,8 +1135,8 @@ export async function queryTradeKlines(params: {
     market: mkt,
     symbol: sym,
     interval_ns: barNs.toString(),
-    t0_ns: trades.length ? getTs(trades[0]).toString() : "0",
-    t1_ns: trades.length ? getTs(trades[trades.length - 1]).toString() : "0",
+    t0_ns: minVis !== null ? minVis.toString() : "0",
+    t1_ns: maxVis !== null ? maxVis.toString() : "0",
     visible_cutoff_ns: params.visibleCutoffNs ?? null,
     total_trades_in_window: trades.length,
     total_volume: totalVol,
@@ -714,6 +1144,161 @@ export async function queryTradeKlines(params: {
     query_ms: performance.now() - t0,
     warning: null,
     bars,
+  };
+}
+
+export async function queryTradeAnalytics(params: {
+  dataRoot: string;
+  revisionId: string | null;
+  market: string;
+  symbol: string;
+  startNs?: string | null;
+  endNs?: string | null;
+  clockMode: ClockMode;
+  visibleCutoffNs?: string | null;
+  minBigNotionalUsdt?: number;
+}): Promise<TradeAnalyticsResponse> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<TradeAnalyticsResponse>("query_trade_analytics", {
+      dataRoot: params.dataRoot,
+      revisionId: params.revisionId,
+      market: params.market,
+      symbol: params.symbol,
+      startNs: params.startNs ?? null,
+      endNs: params.endNs ?? null,
+      clockMode: params.clockMode,
+      visibleCutoffNs: params.visibleCutoffNs ?? null,
+      minBigNotionalUsdt: params.minBigNotionalUsdt ?? 100_000,
+    });
+  }
+  const mkt = normMarket(params.market);
+  const sym = params.symbol.trim().toUpperCase();
+  const sBig = parseBigIntSafe(params.startNs);
+  const eBig = parseBigIntSafe(params.endNs);
+  const cutBig = parseBigIntSafe(params.visibleCutoffNs);
+  const minBig = params.minBigNotionalUsdt ?? 100_000;
+  const getVisTs = (t: BrowserTradeRow) => (params.clockMode === "exchange_diagnostic" ? t.exch_ts_ns : t.ts_ns);
+
+  let totalTrades = 0;
+  let totalVolume = 0;
+  let buyNotional = 0;
+  let sellNotional = 0;
+  let large100k = 0;
+  let large500k = 0;
+  let large1m = 0;
+  const bigTrades: BigTradeRecord[] = [];
+  const topTrades: BigTradeRecord[] = [];
+
+  for (const tr of browserStore.tradesByKey.values()) {
+    if (tr.market !== mkt || tr.symbol !== sym) continue;
+    const vts = getVisTs(tr);
+    if (sBig !== null && vts < sBig) continue;
+    if (eBig !== null && vts >= eBig) continue;
+    if (cutBig !== null && vts > cutBig) continue;
+    const notional = tr.price * tr.qty;
+    totalTrades += 1;
+    totalVolume += tr.qty;
+    if (tr.buyer_is_maker) sellNotional += notional;
+    else buyNotional += notional;
+    if (notional >= 100_000) large100k += 1;
+    if (notional >= 500_000) large500k += 1;
+    if (notional >= 1_000_000) large1m += 1;
+    const rec: BigTradeRecord = {
+      agg_trade_id: tr.agg_trade_id,
+      ts_ns: tr.ts_ns.toString(),
+      exch_ts_ns: tr.exch_ts_ns.toString(),
+      price: tr.price,
+      qty: tr.qty,
+      notional_usdt: notional,
+      buyer_is_maker: tr.buyer_is_maker,
+      source: tr.source,
+    };
+    if (notional >= minBig && bigTrades.length < 4000) bigTrades.push(rec);
+    if (topTrades.length < 20 || notional > topTrades[topTrades.length - 1].notional_usdt) {
+      topTrades.push(rec);
+      topTrades.sort((a, b) => b.notional_usdt - a.notional_usdt);
+      if (topTrades.length > 20) topTrades.length = 20;
+    }
+  }
+
+  return {
+    status: totalTrades > 0 ? "OK" : "EMPTY",
+    clock_mode: params.clockMode,
+    market: mkt,
+    symbol: sym,
+    visible_cutoff_ns: params.visibleCutoffNs ?? null,
+    total_trades: totalTrades,
+    total_volume: totalVolume,
+    total_buy_notional: buyNotional,
+    total_sell_notional: sellNotional,
+    net_taker_notional: buyNotional - sellNotional,
+    large_100k_count: large100k,
+    large_500k_count: large500k,
+    large_1m_count: large1m,
+    big_trades: bigTrades,
+    top_trades: topTrades,
+  };
+}
+
+export async function queryLiquidations(params: {
+  dataRoot: string;
+  revisionId: string | null;
+  market: string;
+  symbol?: string | null;
+  startNs?: string | null;
+  endNs?: string | null;
+  clockMode: ClockMode;
+  visibleCutoffNs?: string | null;
+  limit?: number;
+}): Promise<LiquidationsResponse> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<LiquidationsResponse>("query_liquidations", {
+      dataRoot: params.dataRoot,
+      revisionId: params.revisionId,
+      market: params.market,
+      symbol: params.symbol ?? null,
+      startNs: params.startNs ?? null,
+      endNs: params.endNs ?? null,
+      clockMode: params.clockMode,
+      visibleCutoffNs: params.visibleCutoffNs ?? null,
+      limit: params.limit ?? 50,
+    });
+  }
+  const mkt = normMarket(params.market);
+  const sym = params.symbol && params.symbol !== "ALL" ? params.symbol.trim().toUpperCase() : null;
+  const sBig = parseBigIntSafe(params.startNs);
+  const eBig = parseBigIntSafe(params.endNs);
+  const cutBig = parseBigIntSafe(params.visibleCutoffNs);
+  const getVisTs = (r: BrowserLiqRow) => (params.clockMode === "exchange_diagnostic" ? r.exch_big : r.ts_big);
+
+  const syms = new Set<string>();
+  const matched: BrowserLiqRow[] = [];
+  let totalNotional = 0;
+
+  for (const r of browserStore.liqsByKey.values()) {
+    if (r.market !== mkt) continue;
+    const vts = getVisTs(r);
+    if (sBig !== null && vts < sBig) continue;
+    if (eBig !== null && vts >= eBig) continue;
+    if (cutBig !== null && vts > cutBig) continue;
+    syms.add(r.symbol);
+    if (sym && r.symbol !== sym) continue;
+    matched.push(r);
+    totalNotional += r.notional_usdt;
+  }
+  matched.sort((a, b) => b.notional_usdt - a.notional_usdt);
+  const lim = Math.max(1, Math.min(500, params.limit ?? 50));
+
+  return {
+    status: matched.length > 0 ? "OK" : "EMPTY",
+    clock_mode: params.clockMode,
+    market: mkt,
+    symbol: sym,
+    visible_cutoff_ns: params.visibleCutoffNs ?? null,
+    total_observed: matched.length,
+    total_notional_usdt: totalNotional,
+    symbols_observed: Array.from(syms).sort(),
+    records: matched.slice(0, lim),
   };
 }
 
@@ -727,6 +1312,7 @@ export async function queryL2Frames(params: {
   clockMode: ClockMode;
   visibleCutoffNs?: string | null;
   limit?: number;
+  offset?: number;
 }): Promise<L2FramesResponse> {
   if (isTauriRuntime()) {
     return tauriInvoke<L2FramesResponse>("query_l2_frames", {
@@ -739,6 +1325,7 @@ export async function queryL2Frames(params: {
       clockMode: params.clockMode,
       visibleCutoffNs: params.visibleCutoffNs ?? null,
       limit: params.limit ?? 500,
+      offset: params.offset ?? 0,
     });
   }
   const t0 = performance.now();
@@ -747,10 +1334,10 @@ export async function queryL2Frames(params: {
   const sBig = parseBigIntSafe(params.startNs);
   const eBig = parseBigIntSafe(params.endNs);
   const cutBig = parseBigIntSafe(params.visibleCutoffNs);
-  const getTs = (f: (typeof browserStore.l2Frames)[number]) =>
+  const getTs = (f: L2FrameRecord & { ts_big: bigint; exch_big: bigint }) =>
     params.clockMode === "exchange_diagnostic" ? f.exch_big : f.ts_big;
 
-  const filtered = browserStore.l2Frames
+  const filtered = Array.from(browserStore.l2ByKey.values())
     .filter((f) => {
       if (f.market !== mkt || f.symbol !== sym) return false;
       const ts = getTs(f);
@@ -764,7 +1351,10 @@ export async function queryL2Frames(params: {
       const tb = getTs(b);
       return ta < tb ? -1 : ta > tb ? 1 : 0;
     });
-  const sliced = filtered.slice(0, params.limit ?? 500);
+
+  const lim = Math.max(1, Math.min(20_000, params.limit ?? 500));
+  const off = Math.max(0, params.offset ?? 0);
+  const sliced = filtered.slice(off, off + lim);
 
   return {
     status: sliced.length ? "OK" : "EMPTY",
@@ -779,6 +1369,112 @@ export async function queryL2Frames(params: {
     query_ms: performance.now() - t0,
     warning: null,
     frames: sliced,
+  };
+}
+
+export async function queryL2AsOf(params: {
+  dataRoot: string;
+  revisionId: string | null;
+  market: string;
+  symbol: string;
+  clockMode: ClockMode;
+  cursorTsNs: string;
+  maxAgeNs?: string;
+}): Promise<L2AsOfResponse> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<L2AsOfResponse>("query_l2_as_of", {
+      dataRoot: params.dataRoot,
+      revisionId: params.revisionId,
+      market: params.market,
+      symbol: params.symbol,
+      clockMode: params.clockMode,
+      cursorTsNs: params.cursorTsNs,
+      maxAgeNs: params.maxAgeNs ?? "30000000000",
+    });
+  }
+  const mkt = normMarket(params.market);
+  const sym = params.symbol.trim().toUpperCase();
+  const curBig = parseBigIntSafe(params.cursorTsNs) ?? 0n;
+  const maxAgeBig = parseBigIntSafe(params.maxAgeNs) ?? 30_000_000_000n;
+  const getTs = (f: L2FrameRecord & { ts_big: bigint; exch_big: bigint }) =>
+    params.clockMode === "exchange_diagnostic" ? f.exch_big : f.ts_big;
+
+  const all = Array.from(browserStore.l2ByKey.values())
+    .filter((f) => f.market === mkt && f.symbol === sym)
+    .sort((a, b) => {
+      const ta = getTs(a);
+      const tb = getTs(b);
+      return ta < tb ? -1 : ta > tb ? 1 : 0;
+    });
+
+  if (!all.length) {
+    return {
+      status: "NO_ORDERBOOK",
+      clock_mode: params.clockMode,
+      market: mkt,
+      symbol: sym,
+      cursor_ts_ns: curBig.toString(),
+      max_age_ns: maxAgeBig.toString(),
+      age_ns: null,
+      stale: true,
+      frame: null,
+      available_window_min_ns: null,
+      available_window_max_ns: null,
+      total_frames_for_symbol: 0,
+      message: "当前标的尚未导入盘口帧。",
+    };
+  }
+
+  const minNs = getTs(all[0]).toString();
+  const maxNs = getTs(all[all.length - 1]).toString();
+  let chosen: (L2FrameRecord & { ts_big: bigint; exch_big: bigint }) | null = null;
+  for (const f of all) {
+    if (getTs(f) <= curBig) chosen = f;
+    else break;
+  }
+
+  if (!chosen) {
+    return {
+      status: "BEFORE_FIRST_FRAME",
+      clock_mode: params.clockMode,
+      market: mkt,
+      symbol: sym,
+      cursor_ts_ns: curBig.toString(),
+      max_age_ns: maxAgeBig.toString(),
+      age_ns: null,
+      stale: true,
+      frame: null,
+      available_window_min_ns: minNs,
+      available_window_max_ns: maxNs,
+      total_frames_for_symbol: all.length,
+      message: "当前游标早于首帧盘口到达时刻，盘口为空。",
+    };
+  }
+
+  const age = curBig - getTs(chosen);
+  const stale = age > maxAgeBig || chosen.health === 0;
+  const status = chosen.health === 0 ? "GAP_CLEARED" : age > maxAgeBig ? "STALE_OUT_OF_WINDOW" : "OK";
+  const message =
+    chosen.health === 0
+      ? "盘口处于断流/失同步状态，已清空旧盘口等待快照接桥。"
+      : age > maxAgeBig
+        ? `当前时段无新鲜盘口（最近观测距今 ${(Number(age) / 1e9).toFixed(1)} 秒，超过鲜度上限）。`
+        : null;
+
+  return {
+    status,
+    clock_mode: params.clockMode,
+    market: mkt,
+    symbol: sym,
+    cursor_ts_ns: curBig.toString(),
+    max_age_ns: maxAgeBig.toString(),
+    age_ns: age.toString(),
+    stale,
+    frame: stale ? null : chosen,
+    available_window_min_ns: minNs,
+    available_window_max_ns: maxNs,
+    total_frames_for_symbol: all.length,
+    message,
   };
 }
 
@@ -799,7 +1495,7 @@ export async function queryRecentTrades(params: {
       symbol: params.symbol,
       clockMode: params.clockMode,
       visibleCutoffNs: params.visibleCutoffNs ?? null,
-      limit: params.limit ?? 30,
+      limit: params.limit ?? 40,
     });
   }
   const mkt = normMarket(params.market);
@@ -807,14 +1503,15 @@ export async function queryRecentTrades(params: {
   const cutBig = parseBigIntSafe(params.visibleCutoffNs);
   const getTs = (t: BrowserTradeRow) => (params.clockMode === "exchange_diagnostic" ? t.exch_ts_ns : t.ts_ns);
 
-  const list: RecentTradeRecord[] = Array.from(browserStore.tradesByKey.values())
+  const trades: RecentTradeRecord[] = Array.from(browserStore.tradesByKey.values())
     .filter((t) => t.market === mkt && t.symbol === sym && (cutBig === null || getTs(t) <= cutBig))
     .sort((a, b) => {
       const ta = getTs(a);
       const tb = getTs(b);
-      return ta > tb ? -1 : ta < tb ? 1 : 0;
+      if (ta !== tb) return ta > tb ? -1 : 1;
+      return b.agg_trade_id.localeCompare(a.agg_trade_id);
     })
-    .slice(0, params.limit ?? 30)
+    .slice(0, params.limit ?? 40)
     .map((t) => ({
       agg_trade_id: t.agg_trade_id,
       ts_ns: t.ts_ns.toString(),
@@ -826,12 +1523,12 @@ export async function queryRecentTrades(params: {
     }));
 
   return {
-    status: list.length ? "OK" : "EMPTY",
+    status: trades.length ? "OK" : "EMPTY",
     clock_mode: params.clockMode,
     market: mkt,
     symbol: sym,
     visible_cutoff_ns: params.visibleCutoffNs ?? null,
-    trades: list,
+    trades,
   };
 }
 
@@ -841,32 +1538,32 @@ export async function listBenchmarkSuites(): Promise<SuiteCatalogEntry[]> {
   }
   return [
     {
-      id: "sqlite_index_1m_synthetic",
+      id: "synthetic_1m_quote_rollup",
       runner: "workbench-bench",
-      data_origin: "SYNTHETIC_BENCHMARK",
-      description: "100 万行合成报价冷建索引 + 边界真值校验 + 25 次缩放窗口延迟（独立隔离目录，需桌面端或 CLI 运行）",
-      command_hint: "cargo run --release --bin workbench-bench -- run sqlite_index_1m_synthetic --rows 1000000 --seed 20261201",
+      data_origin: "SYNTHETIC_BENCHMARK_ONLY",
+      description: "独立合成 100 万行报价索引构建、冷首查、100ms rollup 边界一致性与 p95/max 延迟测试。",
+      command_hint: "workbench-bench --suite synthetic_1m_quote_rollup --rows 1000000",
     },
     {
-      id: "sqlite_index_real_jsonl",
+      id: "real_archive_replay_latency",
       runner: "workbench-bench",
-      data_origin: "REAL_FILE_READONLY",
-      description: "只读读取真实 Recorder 导出 JSONL，校验前后 SHA-256 不变并测试查询延迟",
-      command_hint: "cargo run --release --bin workbench-bench -- run sqlite_index_real_jsonl --input <real.jsonl>",
-    },
-    {
-      id: "query_window_boundary_parity",
-      runner: "workbench-bench",
-      data_origin: "SYNTHETIC_BENCHMARK",
-      description: "校验半开区间 [lo, hi) 与 100ms 聚合边界回退零偏差",
-      command_hint: "cargo run --release --bin workbench-bench -- run query_window_boundary_parity",
+      data_origin: "READONLY_REAL_ARCHIVE_COPY",
+      description: "从指定真实 JSONL/CSV 只读输入构建隔离临时索引并测试真实归档重放延迟。",
+      command_hint: "workbench-bench --suite real_archive_replay_latency --input <path>",
     },
     {
       id: "chunk_sha256_throughput",
       runner: "workbench-bench",
-      data_origin: "SYNTHETIC_BENCHMARK",
-      description: "测试流式 SHA-256 校验吞吐（MB/s）与等长篡改拦截",
-      command_hint: "cargo run --release --bin workbench-bench -- run chunk_sha256_throughput",
+      data_origin: "SYNTHETIC_BENCHMARK_ONLY",
+      description: "独立合成 16 MiB 流式 SHA-256 吞吐量与同长度篡改拦截验证。",
+      command_hint: "workbench-bench --suite chunk_sha256_throughput",
+    },
+    {
+      id: "query_window_boundary_parity",
+      runner: "workbench-bench",
+      data_origin: "SYNTHETIC_BENCHMARK_ONLY",
+      description: "隔离半开窗 [start, end) 与 visible_cutoff_ns 前缀截断逐项语义等价核对。",
+      command_hint: "workbench-bench --suite query_window_boundary_parity",
     },
   ];
 }
@@ -878,7 +1575,7 @@ export async function runIsolatedBenchmark(params: {
   seedOverride?: number | null;
 }): Promise<BenchmarkReport> {
   if (!isTauriRuntime()) {
-    throw new Error("独立性能测试需在桌面端或命令行运行：cargo run --release --bin workbench-bench -- run " + params.suite);
+    throw new Error("独立 Benchmark 需在桌面端 Tauri 运行或通过命令行运行 `workbench-bench`。");
   }
   return tauriInvoke<BenchmarkReport>("run_isolated_benchmark", {
     suite: params.suite,
@@ -897,17 +1594,18 @@ export async function mcpCallTool(params: {
   arguments: Record<string, unknown>;
 }): Promise<Record<string, unknown>> {
   if (!isTauriRuntime()) {
-    throw new Error(`MCP 工具 “${params.toolName}” 需要在 Tauri 桌面端运行时调用本地 stdio 进程。`);
+    throw new Error("浏览器预览模式无法启动本地 stdio MCP 子进程，请在桌面客户端中运行。");
   }
   const command = params.server === "recorder" ? params.cfg.default_recorder_bin : params.cfg.default_python_bin;
   const args =
     params.server === "recorder"
       ? ["serve"]
-      : [params.cfg.default_research_script, "--workspace", params.workspaceRoot, "--data-root", params.dataRoot];
-  const env: Record<string, string> = {
-    BINANCE_MCP_DATA_DIR: params.dataRoot,
-    BINANCE_RESEARCH_WORKSPACE: params.workspaceRoot,
-  };
+      : [params.cfg.default_research_script, "--workspace", params.workspaceRoot];
+  const env: Record<string, string> =
+    params.server === "recorder"
+      ? { BINANCE_MCP_DATA_DIR: params.dataRoot }
+      : { BQ_RESEARCH_WORKSPACE: params.workspaceRoot, BINANCE_MCP_DATA_DIR: params.dataRoot };
+
   return tauriInvoke<Record<string, unknown>>("mcp_call_tool", {
     server: params.server,
     command,
@@ -916,4 +1614,9 @@ export async function mcpCallTool(params: {
     toolName: params.toolName,
     arguments: params.arguments,
   });
+}
+
+export async function mcpDisconnect(server: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return tauriInvoke<boolean>("mcp_disconnect", { server });
 }

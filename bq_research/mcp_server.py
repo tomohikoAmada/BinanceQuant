@@ -319,6 +319,7 @@ RESEARCH_TOOL_SPECS: list[dict[str, Any]] = [
                 "allow_holdout": {"type": "boolean"},
                 "holdout_actor": {"type": "string"},
                 "sensitivity_sweep": {"type": "boolean"},
+                "background": {"type": "boolean"},
             },
             "required": ["dataset_id"],
             "additionalProperties": False,
@@ -643,30 +644,85 @@ class BinanceResearchMCP:
                     seed=int(args.get("seed", 42)),
                 )
             elif name == "run_backtest":
-                res = run_backtest(
-                    self.store,
-                    dataset_id=args.get("dataset_id"),
-                    experiment_id=args.get("experiment_id"),
-                    candidate_id=args.get("candidate_id"),
-                    model_id=args.get("model_id"),
-                    engine_lock=str(args.get("engine_lock", "nautilus")),
-                    clock_profile=args.get("clock_profile"),
-                    cost_profile=args.get("cost_profile", "scenario-20261130-v1"),
-                    fill_profile=args.get("fill_profile"),
-                    initial_state=args.get("initial_state"),
-                    seed=int(args.get("seed", 42)),
-                    request_key=args.get("request_key"),
-                    as_of_utc_ns=_opt_int(args.get("as_of_utc_ns"), "as_of_utc_ns"),
-                    allow_holdout=bool(args.get("allow_holdout", False)),
-                    holdout_actor=str(args.get("holdout_actor", "research_mcp")),
-                    sensitivity_sweep=bool(args.get("sensitivity_sweep", False)),
-                )
+                if bool(args.get("background", False)):
+                    import subprocess as _sp
+                    import sys as _sys
+
+                    req_payload = {k: v for k, v in args.items() if k != "background"}
+                    job, reused = self.store.create_or_reuse_job(
+                        tool_name="run_backtest",
+                        request_payload=req_payload,
+                        request_key=args.get("request_key"),
+                    )
+                    if not reused and job["status"] == "queued":
+                        self.store.update_job(job["job_id"], status="running", stage="worker_spawned")
+                        worker_code = "\n".join(
+                            [
+                                "import json, sys",
+                                "from pathlib import Path",
+                                "from bq_research.store import ResearchWorkspaceStore",
+                                "from bq_research.backtest_runner import run_backtest",
+                                "ws, jid, payload = Path(sys.argv[1]), sys.argv[2], json.loads(sys.argv[3])",
+                                "if payload.get('as_of_utc_ns') is not None:",
+                                "    payload['as_of_utc_ns'] = int(payload['as_of_utc_ns'])",
+                                "st = ResearchWorkspaceStore(ws)",
+                                "try:",
+                                "    if st.is_cancel_requested(jid):",
+                                "        st.mark_job_canceled(jid)",
+                                "        sys.exit(0)",
+                                "    out = run_backtest(st, **payload)",
+                                "    if st.is_cancel_requested(jid):",
+                                "        st.mark_job_canceled(jid, stage='canceled_before_commit')",
+                                "        sys.exit(0)",
+                                "    if out.get('status') in ('PASSED', 'COMPLETED', 'OK'):",
+                                "        st.update_job(jid, status='succeeded', stage='completed', result_run_id=out.get('run_id'))",
+                                "    else:",
+                                "        st.update_job(jid, status='failed', stage='blocked_or_failed', error_code=str(out.get('code') or out.get('status')), error_message=str(out.get('reason') or out.get('error') or out.get('message') or ''))",
+                                "except Exception as exc:",
+                                "    st.update_job(jid, status='failed', stage='worker_error', error_code=type(exc).__name__, error_message=str(exc))",
+                                "finally:",
+                                "    st.close()",
+                            ]
+                        )
+                        stderr_log = self.store.jobs_dir / job["job_id"] / "worker.stderr.log"
+                        stderr_log.parent.mkdir(parents=True, exist_ok=True)
+                        with stderr_log.open("wb") as err_fh:
+                            _sp.Popen(
+                                [_sys.executable, "-c", worker_code, str(self.store.workspace_root), job["job_id"], json.dumps(req_payload)],
+                                stdout=_sp.DEVNULL,
+                                stderr=err_fh,
+                            )
+                    res = {
+                        "status": "QUEUED" if not reused else str(job["status"]).upper(),
+                        "background": True,
+                        "reused": reused,
+                        "job_id": job["job_id"],
+                        "job": self.store.get_job(job["job_id"]),
+                    }
+                else:
+                    res = run_backtest(
+                        self.store,
+                        dataset_id=args.get("dataset_id"),
+                        experiment_id=args.get("experiment_id"),
+                        candidate_id=args.get("candidate_id"),
+                        model_id=args.get("model_id"),
+                        engine_lock=str(args.get("engine_lock", "nautilus")),
+                        clock_profile=args.get("clock_profile"),
+                        cost_profile=args.get("cost_profile", "scenario-20261130-v1"),
+                        fill_profile=args.get("fill_profile"),
+                        initial_state=args.get("initial_state"),
+                        seed=int(args.get("seed", 42)),
+                        request_key=args.get("request_key"),
+                        as_of_utc_ns=_opt_int(args.get("as_of_utc_ns"), "as_of_utc_ns"),
+                        allow_holdout=bool(args.get("allow_holdout", False)),
+                        holdout_actor=str(args.get("holdout_actor", "research_mcp")),
+                        sensitivity_sweep=bool(args.get("sensitivity_sweep", False)),
+                    )
             elif name == "get_job":
                 res = self.store.get_job(str(args["job_id"]))
                 res.setdefault("status", "OK")
             elif name == "cancel_job":
                 res = self.store.cancel_job(str(args["job_id"]))
-                res.setdefault("status", "canceled")
             elif name == "list_runs":
                 res = list_runs(
                     self.store,
