@@ -9,6 +9,10 @@ edition = "2021"
 name = "binance_research_workbench_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[[bin]]
+name = "workbench-bench"
+path = "src/bin/workbench_bench.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

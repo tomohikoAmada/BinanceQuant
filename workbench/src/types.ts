@@ -1,6 +1,7 @@
 export type PageId = "data_catalog" | "market_replay" | "research_workspace" | "history_compare";
 export type ClockMode = "strategy_visible" | "exchange_diagnostic";
 export type TimezoneMode = "UTC" | "Local";
+export type ReplayTrackMode = "l2_orderbook" | "trade_klines" | "quote_mid";
 
 export interface WorkbenchConfig {
   default_data_root: string;
@@ -8,7 +9,26 @@ export interface WorkbenchConfig {
   default_recorder_bin: string;
   default_python_bin: string;
   default_research_script: string;
+  python_resolved_from: string;
+  recorder_resolved_from: string;
+  app_cache_dir: string;
+  benchmarks_dir: string;
   platform: string;
+}
+
+export interface ToolchainDiagnosticItem {
+  name: string;
+  ok: boolean;
+  resolved_path: string;
+  resolved_from: string;
+  detail: string;
+  remediation: string | null;
+}
+
+export interface ToolchainDiagnostics {
+  ok: boolean;
+  platform: string;
+  items: ToolchainDiagnosticItem[];
 }
 
 export interface ChunkRecord {
@@ -20,7 +40,9 @@ export interface ChunkRecord {
   storage_id: string;
   relative_path: string;
   stored_sha256: string;
+  actual_sha256?: string | null;
   stored_bytes: number;
+  actual_bytes?: number | null;
   receive_min_ns?: string | null;
   receive_max_ns?: string | null;
   gap: boolean;
@@ -28,6 +50,8 @@ export interface ChunkRecord {
   local_raw_exists: boolean;
   local_sidecar_exists: boolean;
   verified: boolean;
+  decodable: boolean;
+  book_bridgeable: boolean;
   status: string;
 }
 
@@ -39,9 +63,25 @@ export interface PartitionSummary {
   indexed_chunks: number;
   cached_chunks: number;
   verified_chunks: number;
+  decoded_chunks: number;
+  book_bridgeable_chunks: number;
   gap_chunks: number;
   missing_chunks: number;
+  corrupted_chunks: number;
+  chunks_index_sha_verified: boolean;
   resolution_mode: string;
+}
+
+export interface ExportedFileSummary {
+  file_path: string;
+  file_name: string;
+  format: string;
+  size_bytes: number;
+  sha256: string;
+  available_layers: string[];
+  market: string | null;
+  symbol: string | null;
+  row_count_estimate: number;
 }
 
 export interface DataRootInspection {
@@ -59,8 +99,11 @@ export interface DataRootInspection {
   indexed_chunks_total: number;
   locally_cached_raw_total: number;
   verified_chunks_total: number;
+  decoded_chunks_total: number;
+  book_bridgeable_chunks_total: number;
   missing_chunks_total: number;
   corrupted_chunks_total: number;
+  unknown_digest_chunks_total: number;
   partial_files_ignored: number;
   disk_usage: {
     recorder_bytes: number;
@@ -72,6 +115,7 @@ export interface DataRootInspection {
   };
   partitions: PartitionSummary[];
   chunks_sample: ChunkRecord[];
+  exported_files: ExportedFileSummary[];
   remote_paths_blocked_offline: number;
   next_action: string;
 }
@@ -88,47 +132,208 @@ export interface ResearchWorkspaceInspection {
   runs_count: number;
   jobs_count: number;
   interrupted_jobs_count: number;
+  legacy_index_warning: string | null;
   datasets: Array<Record<string, unknown>>;
   experiments: Array<Record<string, unknown>>;
   runs: Array<Record<string, unknown>>;
   jobs: Array<Record<string, unknown>>;
 }
 
+export interface IndexInventory {
+  status: string;
+  index_path: string;
+  schema_version: string | null;
+  markets: string[];
+  symbols: string[];
+  quotes_count: number;
+  trades_count: number;
+  l2_frames_count: number;
+  min_ts_ns: string | null;
+  max_ts_ns: string | null;
+  warning: string | null;
+}
+
+export interface IndexImportSummary {
+  status: string;
+  index_path: string;
+  schema_version: string;
+  files_imported: string[];
+  quotes_inserted: number;
+  trades_inserted: number;
+  trades_deduplicated: number;
+  l2_frames_inserted: number;
+  markets: string[];
+  symbols: string[];
+  elapsed_ms: number;
+}
+
 export interface ReplayBarPoint {
   ts_ns: string;
+  last_ts_ns: string;
   ts_rel_s: number;
   open: number;
   high: number;
   low: number;
   close: number;
+  avg_mid: number;
   bid: number;
   ask: number;
   volume: number;
+  sample_count: number;
   health: number;
   source: string;
 }
 
 export interface ChartWindowResponse {
   status: string;
+  track_kind: string;
+  clock_mode: string;
   market: string;
   symbol: string;
   t0_ns: string;
   t1_ns: string;
+  visible_cutoff_ns: string | null;
   total_rows_in_window: number;
   returned_buckets: number;
   query_ms: number;
+  used_rollup: boolean;
+  warning: string | null;
   points: ReplayBarPoint[];
   gap_segments: [string, string][];
 }
 
-export interface PerfBenchmarkReport {
+export interface TradeKlineBar {
+  open_ts_ns: string;
+  close_ts_ns: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  buy_volume: number;
+  sell_volume: number;
+  trade_count: number;
+  is_forming: boolean;
+  health: number;
+  source: string;
+}
+
+export interface TradeKlinesResponse {
+  status: string;
+  track_kind: string;
+  clock_mode: string;
+  market: string;
+  symbol: string;
+  interval_ns: string;
+  t0_ns: string;
+  t1_ns: string;
+  visible_cutoff_ns: string | null;
+  total_trades_in_window: number;
+  total_volume: number;
+  returned_bars: number;
+  query_ms: number;
+  warning: string | null;
+  bars: TradeKlineBar[];
+}
+
+export interface L2FrameRecord {
+  ts_ns: string;
+  exch_ts_ns: string;
+  update_id: string;
+  best_bid: number;
+  best_ask: number;
+  mid: number;
+  spread: number;
+  imb5: number;
+  imb10: number;
+  bids: [number, number][];
+  asks: [number, number][];
+  health: number;
+  source: string;
+  source_chunk_id: string;
+}
+
+export interface L2FramesResponse {
+  status: string;
+  clock_mode: string;
+  market: string;
+  symbol: string;
+  t0_ns: string;
+  t1_ns: string;
+  visible_cutoff_ns: string | null;
+  total_frames_in_window: number;
+  returned_frames: number;
+  query_ms: number;
+  warning: string | null;
+  frames: L2FrameRecord[];
+}
+
+export interface RecentTradeRecord {
+  agg_trade_id: string;
+  ts_ns: string;
+  exch_ts_ns: string;
+  price: number;
+  qty: number;
+  buyer_is_maker: boolean;
+  source: string;
+}
+
+export interface RecentTradesResponse {
+  status: string;
+  clock_mode: string;
+  market: string;
+  symbol: string;
+  visible_cutoff_ns: string | null;
+  trades: RecentTradeRecord[];
+}
+
+export interface SuiteCatalogEntry {
+  id: string;
+  runner: string;
+  data_origin: string;
+  description: string;
+  command_hint: string;
+}
+
+export interface SemanticCheckItem {
+  name: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface LatencyStats {
+  n: number;
+  percentile_method: string;
+  cold_first_ms: number;
+  p50_ms: number;
+  p95_ms: number;
+  max_ms: number;
+  raw_samples_ms: number[];
+}
+
+export interface BenchmarkReport {
+  run_id: string;
+  suite: string;
+  data_origin: string;
+  generator_seed: number | null;
+  generator_distribution: string | null;
+  isolation_dir: string;
+  readonly_input: string | null;
   total_rows: number;
-  cold_index_ms: number;
-  zoom_p50_ms: number;
-  zoom_p95_ms: number;
-  zoom_max_ms: number;
-  zoom_iterations: number;
+  cold_build_ms: number;
+  throughput_mb_per_s: number | null;
+  query_stats: LatencyStats;
+  semantic_verified: boolean;
+  semantic_checks: SemanticCheckItem[];
   within_budget: boolean;
+  budget_note: string;
+  environment: {
+    os: string;
+    arch: string;
+    cpu_threads: number;
+    build_profile: string;
+    git_commit: string | null;
+  };
 }
 
 export interface AlignedToolEntry {
@@ -172,17 +377,36 @@ export interface AlignedCapabilityManifest {
   endpoints_catalog: EndpointCapability[];
 }
 
-/** Format decimal nanosecond string cleanly with BigInt without losing int64 precision in JS float. */
 export function formatNsTimestamp(nsStr: string | null | undefined, tz: TimezoneMode): string {
   if (!nsStr || nsStr === "0") return "—";
   try {
     const ns = BigInt(nsStr);
     const ms = Number(ns / 1_000_000n);
-    const subNs = Number(ns % 1_000_000n);
+    const subMs = Number((ns % 1_000_000n) / 1_000n); // microseconds
     const d = new Date(ms);
     if (Number.isNaN(d.getTime())) return nsStr;
-    const base = tz === "UTC" ? d.toISOString().replace("T", " ").replace("Z", "") : d.toLocaleString();
-    return `${base}.${String(Math.abs(subNs)).padStart(6, "0")} ${tz}`;
+    if (tz === "UTC") {
+      return `${d.toISOString().replace("T", " ").replace("Z", "")}.${String(Math.abs(subMs)).padStart(3, "0")} UTC`;
+    }
+    const pad = (n: number, w = 2) => String(n).padStart(w, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)} 本地`;
+  } catch {
+    return String(nsStr);
+  }
+}
+
+export function formatNsShortTime(nsStr: string | null | undefined, tz: TimezoneMode): string {
+  if (!nsStr || nsStr === "0") return "—";
+  try {
+    const ns = BigInt(nsStr);
+    const ms = Number(ns / 1_000_000n);
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return nsStr;
+    const pad = (n: number, w = 2) => String(n).padStart(w, "0");
+    if (tz === "UTC") {
+      return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+    }
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   } catch {
     return String(nsStr);
   }

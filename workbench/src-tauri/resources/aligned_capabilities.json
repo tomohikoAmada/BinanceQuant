@@ -1,5 +1,5 @@
 {
-  "aligned_digest": "3f97beeffafd30df3e9b4378e5dfd99d78a6a488d8e4f8d7259bbdd172766694",
+  "aligned_digest": "4aa5f86f53321b1cce292da7c11ca80c0a2bbb38e76d8c2757985469833f834e",
   "app_name": "BinanceResearchWorkbench",
   "endpoints_catalog": [
     {
@@ -3355,7 +3355,7 @@
       "page": "data_catalog",
       "server": "recorder",
       "sub_actions": [
-        "status",
+        "inspect",
         "estimate",
         "prefetch",
         "jobs",
@@ -3363,7 +3363,7 @@
         "resume"
       ],
       "tool": "manage_local_cache",
-      "ui_entrypoint": "DataCatalogPage -> Estimate / Prefetch / Jobs (status, estimate, prefetch, list, cancel, resume)"
+      "ui_entrypoint": "\u6570\u636e\u4e0e\u4e0b\u8f7d -> \u672c\u5730\u7f13\u5b58\u6838\u9a8c\u4e0e\u6709\u754c\u9884\u53d6 (inspect, estimate, prefetch, jobs, cancel, resume)"
     },
     {
       "description": "Query derivatives metrics across USD-M, COIN-M, and Options: mark price & funding rate, open interest, long/short ratios, taker buy/sell volume, basis, and Options mark/open interest.",

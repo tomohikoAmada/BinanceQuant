@@ -76,3 +76,24 @@ def test_bidirectional_external_mcp_and_workbench_workspace_interop(tmp_path: Pa
     listed = json.loads(listed_raw)
     assert listed["active_selection"]["active_experiment_id"] == exp1["experiment_id"]
     assert listed["total"] == 1
+
+
+def test_workbench_m_nt4_6_no_synthetic_production_code_and_aligned_actions() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    manifest = json.loads(
+        (repo_root / "workbench" / "src-tauri" / "resources" / "aligned_capabilities.json").read_text(encoding="utf-8")
+    )
+    cache_tool = next(t for t in manifest["tools"] if t["tool"] == "manage_local_cache")
+    assert "inspect" in cache_tool["sub_actions"]
+    assert "status" not in cache_tool["sub_actions"]
+
+    sqlite_rs = (repo_root / "workbench" / "src-tauri" / "src" / "sqlite_index.rs").read_text(encoding="utf-8")
+    lib_rs = (repo_root / "workbench" / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
+    api_ts = (repo_root / "workbench" / "src" / "api.ts").read_text(encoding="utf-8")
+    assert "seed_synthetic_or_file_ticks" not in sqlite_rs
+    assert "run_perf_benchmark_1m" not in lib_rs
+    assert "rebuild_tick_index" not in lib_rs
+    assert "browser_preview_stub" not in api_ts
+    assert "Math.sin(" not in api_ts
+    assert (repo_root / "workbench" / "src-tauri" / "src" / "bin" / "workbench_bench.rs").is_file()
+

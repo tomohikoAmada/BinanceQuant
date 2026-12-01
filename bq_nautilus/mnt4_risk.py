@@ -56,21 +56,34 @@ class SingleKeyedProcessLock:
         self.environment = str(environment)
         self.account_id = str(account_id)
         self.trader_id = str(trader_id)
-        self.service_user = service_user or os.environ.get("USER", "unknown")
+        self.service_user = service_user or os.environ.get("USER") or os.environ.get("USERNAME") or "unknown"
         self._fd: int | None = None
 
     def acquire(self) -> dict[str, Any]:
-        fcntl_mod = _import_fcntl()
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl_mod.flock(fd, fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB)
-        except BlockingIOError as exc:
-            os.close(fd)
-            holder = self.inspect_holder()
-            raise SingleInstanceLockError(
-                f"Keyed process lock already held at {self.lock_path}: {holder}"
-            ) from exc
+        if os.name == "nt":  # pragma: no cover - Windows exclusive lock fallback
+            import msvcrt
+
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                os.close(fd)
+                holder = self.inspect_holder()
+                raise SingleInstanceLockError(
+                    f"Keyed process lock already held at {self.lock_path}: {holder}"
+                ) from exc
+        else:
+            fcntl_mod = _import_fcntl()
+            try:
+                fcntl_mod.flock(fd, fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB)
+            except BlockingIOError as exc:
+                os.close(fd)
+                holder = self.inspect_holder()
+                raise SingleInstanceLockError(
+                    f"Keyed process lock already held at {self.lock_path}: {holder}"
+                ) from exc
         meta = {
             "pid": os.getpid(),
             "environment": self.environment,
@@ -97,9 +110,15 @@ class SingleKeyedProcessLock:
 
     def release(self) -> None:
         if self._fd is not None:
-            fcntl_mod = _import_fcntl()
             try:
-                fcntl_mod.flock(self._fd, fcntl_mod.LOCK_UN)
+                if os.name == "nt":  # pragma: no cover - Windows unlock fallback
+                    import msvcrt
+
+                    os.lseek(self._fd, 0, os.SEEK_SET)
+                    msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl_mod = _import_fcntl()
+                    fcntl_mod.flock(self._fd, fcntl_mod.LOCK_UN)
             finally:
                 os.close(self._fd)
                 self._fd = None

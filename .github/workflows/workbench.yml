@@ -5,10 +5,11 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["main"]
+  workflow_dispatch:
 
 jobs:
   workbench-build-and-test:
-    name: Workbench (${{ matrix.os }})
+    name: Workbench Functional & Bundle (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -46,10 +47,37 @@ jobs:
           npm ci
           npm run build
 
-      - name: Run Rust unit, Go-cache parity & 1M tick performance benchmark tests
+      - name: Run Rust functional, SHA-256, SQLite parity, MCP isolation & benchmark-isolation tests
         working-directory: workbench/src-tauri
-        run: cargo test --release -- --nocapture
+        run: cargo test --release --lib -- --nocapture
+
+      - name: Build standalone workbench-bench CLI
+        working-directory: workbench/src-tauri
+        run: |
+          cargo build --release --bin workbench-bench
+          cargo run --release --bin workbench-bench -- list
 
       - name: Package Tauri desktop application bundle (${{ matrix.tauri_bundles }})
         working-directory: workbench
         run: npx tauri build --bundles ${{ matrix.tauri_bundles }}
+
+  workbench-benchmark:
+    name: Independent Benchmark (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run isolated 1M synthetic benchmark & boundary parity via workbench-bench
+        working-directory: workbench/src-tauri
+        run: |
+          cargo run --release --bin workbench-bench -- run query_window_boundary_parity
+          cargo run --release --bin workbench-bench -- run chunk_sha256_throughput
+          cargo run --release --bin workbench-bench -- run sqlite_index_1m_synthetic --rows 1000000 --seed 20261201
+          cargo run --release --bin workbench-bench -- report latest
+        shell: bash

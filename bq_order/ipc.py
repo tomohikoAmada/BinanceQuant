@@ -57,8 +57,13 @@ def deserialize_intent(payload: dict[str, Any]) -> tuple[OrderIntent, Decimal | 
     return intent, limit_px, ref_px
 
 
-class _OrderUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
+if hasattr(socketserver, "UnixStreamServer"):
+
+    class _OrderUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+
+else:  # pragma: no cover - Windows does not expose UnixStreamServer
+    _OrderUnixServer = None  # type: ignore[assignment]
 
 
 class OrderIpcServer:
@@ -69,10 +74,12 @@ class OrderIpcServer:
         self._guard = guard
         self._default_ref_price = default_ref_price
         self._lock = threading.Lock()
-        self._server: _OrderUnixServer | None = None
+        self._server: Any = None
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
+        if _OrderUnixServer is None:
+            raise NotImplementedError("OrderIpcServer requires Unix Domain Sockets (Linux/macOS)")
         self._socket_path.parent.mkdir(parents=True, exist_ok=True)
         if self._socket_path.exists():
             self._socket_path.unlink()

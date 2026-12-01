@@ -41,8 +41,8 @@ UI_ENTRY_MAP: dict[str, dict[str, Any]] = {
     "manage_local_cache": {
         "server": "recorder",
         "page": "data_catalog",
-        "ui_entrypoint": "DataCatalogPage -> Estimate / Prefetch / Jobs (status, estimate, prefetch, list, cancel, resume)",
-        "sub_actions": ["status", "estimate", "prefetch", "jobs", "cancel", "resume"],
+        "ui_entrypoint": "数据与下载 -> 本地缓存核验与有界预取 (inspect, estimate, prefetch, jobs, cancel, resume)",
+        "sub_actions": ["inspect", "estimate", "prefetch", "jobs", "cancel", "resume"],
         "execution_modes": ["offline", "online_public"],
         "markets": ["spot", "usdm", "coinm", "options"],
     },
