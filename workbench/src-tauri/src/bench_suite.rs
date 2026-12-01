@@ -260,7 +260,7 @@ impl SplitMix64 {
 }
 
 /// Populates an isolated SQLite v2 DB with synthetic benchmark quotes (STRICTLY inside `bench_suite.rs`,
-/// tagged `source = "SYNTHETIC_BENCHMARK"`).
+/// tagged `source = "SYNTHETIC_BENCHMARK"`), streaming 100ms rollups in the same single pass.
 fn populate_isolated_synthetic_quotes(
     db_path: &Path,
     rows: usize,
@@ -268,6 +268,7 @@ fn populate_isolated_synthetic_quotes(
     base_ns: i64,
     step_ns: i64,
 ) -> Result<f64, String> {
+    const BUCKET_NS: i64 = 100_000_000;
     let t0 = Instant::now();
     let mut conn = init_index_db(db_path)?;
     conn.execute_batch(
@@ -281,6 +282,59 @@ fn populate_isolated_synthetic_quotes(
     let mut rng = SplitMix64(seed);
     let gap_lo = rows / 2;
     let gap_hi = gap_lo + (rows / 50).max(5);
+
+    struct StreamAcc {
+        bucket_ns: i64,
+        first_ts: i64,
+        last_ts: i64,
+        first_mid: f64,
+        last_mid: f64,
+        low_mid: f64,
+        high_mid: f64,
+        sum_bid: f64,
+        sum_ask: f64,
+        sum_mid: f64,
+        min_health: i64,
+        row_count: i64,
+    }
+    impl StreamAcc {
+        fn new(bkt: i64, ts: i64, bid: f64, ask: f64, mid: f64, health: i64) -> Self {
+            Self {
+                bucket_ns: bkt,
+                first_ts: ts,
+                last_ts: ts,
+                first_mid: mid,
+                last_mid: mid,
+                low_mid: mid,
+                high_mid: mid,
+                sum_bid: bid,
+                sum_ask: ask,
+                sum_mid: mid,
+                min_health: health,
+                row_count: 1,
+            }
+        }
+        fn push(&mut self, ts: i64, bid: f64, ask: f64, mid: f64, health: i64) {
+            self.last_ts = ts;
+            self.last_mid = mid;
+            if mid < self.low_mid {
+                self.low_mid = mid;
+            }
+            if mid > self.high_mid {
+                self.high_mid = mid;
+            }
+            self.sum_bid += bid;
+            self.sum_ask += ask;
+            self.sum_mid += mid;
+            if health < self.min_health {
+                self.min_health = health;
+            }
+            self.row_count += 1;
+        }
+    }
+
+    let mut sv_rollups: Vec<StreamAcc> = Vec::with_capacity((rows / 100).max(16));
+    let mut sv_cur: Option<StreamAcc> = None;
 
     let tx = conn.transaction().map_err(|e| format!("begin bench tx: {e}"))?;
     {
@@ -305,15 +359,53 @@ fn populate_isolated_synthetic_quotes(
             let health = if i >= gap_lo && i < gap_hi { 0i64 } else { 1i64 };
             stmt.execute(params!["SPOT", "BTCUSDT", ts, exch_ts, bid, ask, mid, health])
                 .map_err(|e| format!("insert bench row: {e}"))?;
+
+            let bkt = ts.div_euclid(BUCKET_NS) * BUCKET_NS;
+            match sv_cur.as_mut() {
+                Some(acc) if acc.bucket_ns == bkt => acc.push(ts, bid, ask, mid, health),
+                _ => {
+                    if let Some(prev) = sv_cur.take() {
+                        sv_rollups.push(prev);
+                    }
+                    sv_cur = Some(StreamAcc::new(bkt, ts, bid, ask, mid, health));
+                }
+            }
+        }
+        if let Some(prev) = sv_cur.take() {
+            sv_rollups.push(prev);
+        }
+
+        let mut rstmt = tx
+            .prepare_cached(
+                "INSERT INTO quote_rollup_100ms
+                 (market, symbol, clock_mode, bucket_ns, first_ts, last_ts, first_mid, last_mid,
+                  low_mid, high_mid, sum_bid, sum_ask, sum_mid, min_health, row_count, sample_source)
+                 VALUES ('SPOT', 'BTCUSDT', 'strategy_visible', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'SYNTHETIC_BENCHMARK')",
+            )
+            .map_err(|e| format!("prep bench rollup insert: {e}"))?;
+        for r in sv_rollups {
+            rstmt
+                .execute(params![
+                    r.bucket_ns,
+                    r.first_ts,
+                    r.last_ts,
+                    r.first_mid,
+                    r.last_mid,
+                    r.low_mid,
+                    r.high_mid,
+                    r.sum_bid,
+                    r.sum_ask,
+                    r.sum_mid,
+                    r.min_health,
+                    r.row_count
+                ])
+                .map_err(|e| format!("insert bench rollup: {e}"))?;
         }
     }
     tx.commit().map_err(|e| format!("commit bench tx: {e}"))?;
 
-    rebuild_quote_rollups(&mut conn)?;
-
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_quote_mkt_sym_ts ON quote_events (market, symbol, ts_ns);
-         CREATE INDEX IF NOT EXISTS idx_quote_mkt_sym_exch ON quote_events (market, symbol, exch_ts_ns);
          CREATE INDEX IF NOT EXISTS idx_qrollup_mkt_sym_clk_bkt ON quote_rollup_100ms (market, symbol, clock_mode, bucket_ns);",
     )
     .map_err(|e| format!("rebuild bench idx: {e}"))?;

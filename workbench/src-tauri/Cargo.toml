@@ -4,6 +4,7 @@ version = "0.4.6"
 description = "Cross-platform Tauri 2 desktop workbench for Binance Market Data & Research MCPs (M-NT4.6)"
 authors = ["BinanceQuant Team"]
 edition = "2021"
+default-run = "binance-research-workbench"
 
 [lib]
 name = "binance_research_workbench_lib"
