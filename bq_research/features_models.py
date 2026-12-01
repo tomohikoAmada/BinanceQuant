@@ -7,14 +7,16 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from bq_feature.engine import FeatureEngine, FeatureState
-from bq_feed.events import StreamHealthEvent
+from bq_feed.events import ReferenceObservationEvent, StreamHealthEvent
 from bq_model.bundle import DEFAULT_FEATURES, ModelBundle, fit_walk_forward_model
 
+from .clocks import resolve_event_clock
 from .datasets import load_frozen_dataset
 from .experiments import get_experiment
 from .store import ResearchWorkspaceStore, atomic_write_json, canonical_digest
@@ -31,34 +33,68 @@ def export_features(
 ) -> dict[str, Any]:
     """Compute strictly as-of causal features from a frozen dataset and persist features.parquet."""
     manifest, events = load_frozen_dataset(store, dataset_id)
-    eng = FeatureEngine(strict_receive_time=strict_receive_time)
+    clock_policy = str(manifest.get("clock_policy") or "recorder_receive_utc_ns")
+    effective_strict = strict_receive_time or (not str(dependency_policy).startswith("exploratory"))
+    eng = FeatureEngine(strict_receive_time=effective_strict)
     state = FeatureState()
     rows: list[dict[str, Any]] = []
     skipped_after_as_of = 0
+    skipped_missing_clock = 0
+    skipped_duplicate_ref = 0
+    seen_ref_keys: set[tuple[Any, ...]] = set()
 
-    for ev in events:
+    # Order events monotonically by resolved visible_ns while strictly preserving input arrival order on ties.
+    ordered_events: list[tuple[int, int, Any, Any]] = []
+    for idx, ev in enumerate(events):
+        clk = resolve_event_clock(ev, clock_policy=clock_policy)
+        if clk.visible_ns is None:
+            skipped_missing_clock += 1
+            continue
+        if as_of_utc_ns is not None and clk.visible_ns > int(as_of_utc_ns):
+            skipped_after_as_of += 1
+            continue
+        ordered_events.append((clk.visible_ns, idx, ev, clk))
+    ordered_events.sort(key=lambda item: (item[0], item[1]))
+
+    for vis_ns, _idx, ev, clk in ordered_events:
         if isinstance(ev, StreamHealthEvent):
-            ts_ev = int(ev.observed_time_utc_ns)
-            if as_of_utc_ns is not None and ts_ev > as_of_utc_ns:
-                skipped_after_as_of += 1
-                continue
             eng.on_health(state, ev)
-        else:
-            ts_ev = ev.receive_time_utc_ns
-            if as_of_utc_ns is not None and ts_ev is not None and int(ts_ev) > as_of_utc_ns:
-                skipped_after_as_of += 1
+        elif isinstance(ev, ReferenceObservationEvent):
+            ref_key = (
+                ev.market.value,
+                ev.symbol,
+                ev.source_kind,
+                ev.source_time_ms,
+                ev.funding_time_ms,
+                ev.payload_json,
+                vis_ns,
+            )
+            if ref_key in seen_ref_keys:
+                skipped_duplicate_ref += 1
                 continue
+            seen_ref_keys.add(ref_key)
+            eng.update(state, ev)
+        else:
             vec = eng.update(state, ev)
             if vec is not None:
                 st = state.get(ev.market, ev.symbol)
                 row = asdict(vec)
+                row["timestamp_ns"] = int(vis_ns)
                 row["health_epoch"] = st.health_epoch
+                row["exchange_ts_ns"] = clk.exchange_ts_ns
+                row["receive_ns"] = clk.receive_ns
+                row["first_observed_ns"] = clk.first_observed_ns
+                row["clock_quality"] = clk.clock_quality
                 rows.append(row)
 
     schema = pa.schema(
         [
             ("delivery_seq", pa.int64()),
             ("timestamp_ns", pa.int64()),
+            ("exchange_ts_ns", pa.int64()),
+            ("receive_ns", pa.int64()),
+            ("first_observed_ns", pa.int64()),
+            ("clock_quality", pa.string()),
             ("market", pa.string()),
             ("symbol", pa.string()),
             ("health_valid", pa.bool_()),
@@ -84,11 +120,11 @@ def export_features(
         {
             "dataset_digest": manifest["dataset_digest"],
             "feature_spec_id": feature_spec_id,
+            "clock_policy": clock_policy,
             "as_of_utc_ns": as_of_utc_ns,
             "dependency_policy": dependency_policy,
             "row_count": len(rows),
-            "first_ts": rows[0]["timestamp_ns"] if rows else None,
-            "last_ts": rows[-1]["timestamp_ns"] if rows else None,
+            "rows_digest": canonical_digest(rows),
         }
     )
     feature_artifact_id = f"feat-{feature_digest[:14]}"
@@ -100,7 +136,9 @@ def export_features(
         table = pa.table(cols, schema=schema)
     else:
         table = pa.table({f.name: pa.array([], type=f.type) for f in schema}, schema=schema)
-    pq.write_table(table, pq_path, compression="zstd")
+    tmp_pq = fdir / f".tmp_features_{uuid4().hex[:8]}.parquet"
+    pq.write_table(table, tmp_pq, compression="zstd")
+    tmp_pq.replace(pq_path)
 
     healthy_count = sum(1 for r in rows if r["health_valid"])
     missingness_rate = round(1.0 - (healthy_count / len(rows)), 6) if rows else 1.0
@@ -111,13 +149,15 @@ def export_features(
         "dataset_id": dataset_id,
         "dataset_digest": manifest["dataset_digest"],
         "feature_spec_id": feature_spec_id,
+        "clock_policy": clock_policy,
         "as_of_utc_ns": str(as_of_utc_ns) if as_of_utc_ns is not None else None,
         "dependency_policy": dependency_policy,
         "row_count": len(rows),
         "healthy_row_count": healthy_count,
         "unhealthy_or_missing_rate": missingness_rate,
         "skipped_after_as_of": skipped_after_as_of,
-        "skipped_missing_clock": eng.skipped_missing_receive_time_count,
+        "skipped_missing_clock": skipped_missing_clock + eng.skipped_missing_receive_time_count,
+        "skipped_duplicate_reference": skipped_duplicate_ref,
         "min_visible_ts_ns": str(rows[0]["timestamp_ns"]) if rows else None,
         "max_visible_ts_ns": str(rows[-1]["timestamp_ns"]) if rows else None,
         "parquet_rel_path": f"features/{feature_artifact_id}/features.parquet",

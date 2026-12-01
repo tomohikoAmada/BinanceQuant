@@ -15,6 +15,7 @@ from bq_feed.events import (
     AggTradeEvent,
     BookTickerEvent,
     Market,
+    MarkPriceEvent,
     ReferenceObservationEvent,
     Stream,
     StreamHealthEvent,
@@ -22,8 +23,11 @@ from bq_feed.events import (
 )
 from bq_research import (
     BinanceResearchMCP,
+    DatasetIntegrityError,
     RESEARCH_TOOL_SPECS,
     ResearchWorkspaceStore,
+    compute_independent_valuation,
+    load_frozen_dataset,
 )
 
 
@@ -291,3 +295,269 @@ def test_legacy_run_compat_compare_runs_and_cli_mcp_parity(tmp_path: Path) -> No
         )
     )
     assert cli_exp["candidate_digest"] == exp["candidate_digest"]
+
+
+def test_frozen_dataset_dual_sha256_tamper_detection_and_legacy_compat(tmp_path: Path) -> None:
+    events = _sample_events(6)
+    with BinanceResearchMCP(tmp_path / "ws") as srv:
+        ds = srv.call_tool("freeze_dataset", {"events": events, "market": "SPOT", "symbols": ["BTCUSDT"]})
+        did = ds["dataset_id"]
+        assert ds["events_file_sha256"] and ds["events_semantic_sha256"]
+        dm, loaded = load_frozen_dataset(srv.store, did)
+        assert dm["integrity_verification"]["status"] == "VERIFIED"
+        assert dm["integrity_verification"]["file_sha256_checked"] is True
+        assert len(loaded) == len(events)
+
+        # Same-length price tamper ("95000.00" -> "94000.00") MUST fail verification!
+        epath = srv.store.datasets_dir / did / "events.jsonl"
+        lines = epath.read_text(encoding="utf-8").splitlines()
+        row0 = json.loads(lines[0])
+        row0["best_bid_price"] = "94000.00"
+        lines[0] = json.dumps(row0, sort_keys=True)
+        epath.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        with pytest.raises(DatasetIntegrityError, match="file byte SHA-256 mismatch"):
+            load_frozen_dataset(srv.store, did)
+        blocked = srv.call_tool("export_features", {"dataset_id": did})
+        assert blocked["status"] == "BLOCKED" and blocked["code"] == "FROZEN_DATASET_TAMPERED"
+
+        # Legacy manifest without events_file_sha256 still verifies via legacy events_sha256
+        ds2 = srv.call_tool("freeze_dataset", {"events": _sample_events(4), "market": "SPOT", "symbols": ["BTCUSDT"]})
+        mpath2 = srv.store.datasets_dir / ds2["dataset_id"] / "manifest.json"
+        m2 = json.loads(mpath2.read_text(encoding="utf-8"))
+        m2.pop("events_file_sha256", None)
+        m2.pop("events_semantic_sha256", None)
+        mpath2.write_text(json.dumps(m2, indent=2), encoding="utf-8")
+        dm2, _ = load_frozen_dataset(srv.store, ds2["dataset_id"])
+        assert dm2["integrity_verification"]["status"] == "VERIFIED_LEGACY_SEMANTIC_ONLY"
+        assert dm2["integrity_verification"]["file_sha256_checked"] is False
+
+        # Manifest with neither digest fails closed
+        m2.pop("events_sha256", None)
+        mpath2.write_text(json.dumps(m2, indent=2), encoding="utf-8")
+        with pytest.raises(DatasetIntegrityError, match="cannot verify"):
+            load_frozen_dataset(srv.store, ds2["dataset_id"])
+
+
+def test_unified_visible_clock_excludes_late_ref_missing_clock_preserves_ties_and_dedup(tmp_path: Path) -> None:
+    base = 1_795_800_000_000_000_000
+    bbo = [
+        event_to_dict(
+            BookTickerEvent(
+                venue="BINANCE",
+                market=Market.SPOT,
+                symbol="BTCUSDT",
+                update_id=i + 1,
+                best_bid_price=Decimal(95000 + i),
+                best_bid_quantity=Decimal("2"),
+                best_ask_price=Decimal(95001 + i),
+                best_ask_quantity=Decimal("1"),
+                receive_time_utc_ns=base + i * 250_000_000,
+            )
+        )
+        for i in range(6)
+    ]
+    late_ref = event_to_dict(
+        ReferenceObservationEvent(
+            venue="BINANCE",
+            market=Market.SPOT,
+            symbol="BTCUSDT",
+            source_kind="open_interest_5m",
+            observe_time_utc_ns=base + 1_000_000_000_000,
+            receive_time_utc_ns=None,
+        )
+    )
+    unknown_clock_ref = event_to_dict(
+        ReferenceObservationEvent(
+            venue="BINANCE",
+            market=Market.SPOT,
+            symbol="BTCUSDT",
+            source_kind="open_interest_5m",
+            observe_time_utc_ns=None,
+            receive_time_utc_ns=None,
+        )
+    )
+    with BinanceResearchMCP(tmp_path / "ws") as srv:
+        # Late reference (receive=None, observe > end) and unknown-clock event must both be excluded
+        ds = srv.call_tool(
+            "freeze_dataset",
+            {
+                "events": [*bbo, late_ref, unknown_clock_ref],
+                "market": "SPOT",
+                "symbols": ["BTCUSDT"],
+                "start_utc_ns": str(base),
+                "end_utc_ns": str(base + 6_000_000_000),
+            },
+        )
+        assert ds["excluded_out_of_window_count"] == 1
+        assert ds["excluded_unknown_clock_count"] == 1
+        _, evs = load_frozen_dataset(srv.store, ds["dataset_id"])
+        assert not any(isinstance(e, ReferenceObservationEvent) for e in evs)
+
+        # Late/revised OI & duplicate observation must leave earlier feature rows identical
+        oi_v1 = event_to_dict(
+            ReferenceObservationEvent(
+                venue="BINANCE",
+                market=Market.SPOT,
+                symbol="BTCUSDT",
+                source_kind="open_interest_5m",
+                source_time_ms=base // 1_000_000,
+                observe_time_utc_ns=base + 900_000_000,
+                payload_json=json.dumps({"openInterest": "100"}),
+                funding_rate_settled=Decimal("0.0001"),
+            )
+        )
+        oi_v2_rev = event_to_dict(
+            ReferenceObservationEvent(
+                venue="BINANCE",
+                market=Market.SPOT,
+                symbol="BTCUSDT",
+                source_kind="open_interest_5m",
+                source_time_ms=base // 1_000_000,
+                observe_time_utc_ns=base + 1_100_000_000,
+                payload_json=json.dumps({"openInterest": "99999"}),
+                funding_rate_settled=Decimal("0.005"),
+            )
+        )
+        ds_base = srv.call_tool("freeze_dataset", {"events": bbo, "market": "SPOT", "symbols": ["BTCUSDT"]})
+        ds_oi = srv.call_tool("freeze_dataset", {"events": [*bbo, oi_v1, oi_v1, oi_v2_rev], "market": "SPOT", "symbols": ["BTCUSDT"]})
+        f_base = srv.call_tool("export_features", {"dataset_id": ds_base["dataset_id"]})
+        f_oi = srv.call_tool("export_features", {"dataset_id": ds_oi["dataset_id"]})
+        assert f_oi["skipped_duplicate_reference"] == 1
+        rows_base = srv.call_tool("read_artifact", {"artifact_id": f_base["feature_artifact_id"], "limit": 20})["rows"]
+        rows_oi = srv.call_tool("read_artifact", {"artifact_id": f_oi["feature_artifact_id"], "limit": 20})["rows"]
+        # All rows before oi_v1 (ts < base + 900ms, i.e., first 4 quotes) must match row-by-row
+        early_base = [r for r in rows_base if int(r["timestamp_ns"]) < base + 900_000_000]
+        early_oi = [r for r in rows_oi if int(r["timestamp_ns"]) < base + 900_000_000]
+        assert early_base == early_oi
+
+        # Same-timestamp reversed arrival order preserves input arrival order
+        q_a = event_to_dict(BookTickerEvent("BINANCE", Market.SPOT, "BTCUSDT", Decimal("100"), Decimal("2"), Decimal("101"), Decimal("1"), update_id=1, receive_time_utc_ns=base))
+        q_b = event_to_dict(BookTickerEvent("BINANCE", Market.SPOT, "BTCUSDT", Decimal("105"), Decimal("2"), Decimal("106"), Decimal("1"), update_id=2, receive_time_utc_ns=base))
+        ds_ab = srv.call_tool("freeze_dataset", {"events": [q_a, q_b], "market": "SPOT", "symbols": ["BTCUSDT"]})
+        ds_ba = srv.call_tool("freeze_dataset", {"events": [q_b, q_a], "market": "SPOT", "symbols": ["BTCUSDT"]})
+        r_ab = srv.call_tool("read_artifact", {"artifact_id": srv.call_tool("export_features", {"dataset_id": ds_ab["dataset_id"]})["feature_artifact_id"]})["rows"]
+        r_ba = srv.call_tool("read_artifact", {"artifact_id": srv.call_tool("export_features", {"dataset_id": ds_ba["dataset_id"]})["feature_artifact_id"]})["rows"]
+        assert [r["mid_price"] for r in r_ab] == [100.5, 105.5]
+        assert [r["mid_price"] for r in r_ba] == [105.5, 100.5]
+
+
+def test_independent_valuation_spot_usdm_mark_close_funding_rebate_and_missing_price(tmp_path: Path) -> None:
+    base = 1_795_800_000_000_000_000
+    spot_evs = [
+        BookTickerEvent("BINANCE", Market.SPOT, "BTCUSDT", Decimal("95000"), Decimal("3"), Decimal("95001"), Decimal("1"), receive_time_utc_ns=base),
+        BookTickerEvent("BINANCE", Market.SPOT, "BTCUSDT", Decimal("95023"), Decimal("3"), Decimal("95024"), Decimal("1"), receive_time_utc_ns=base + 1_000_000_000),
+    ]
+    v_spot = compute_independent_valuation(
+        market=Market.SPOT,
+        symbol="BTCUSDT",
+        visible_events=spot_evs,
+        fills=[],
+        starting_usdt=Decimal("100"),
+        starting_base=Decimal("1"),
+    )
+    assert v_spot["pnl_usdt"] == "23.00000000"
+    assert v_spot["unrealized_pnl_usdt"] == "23.00000000"
+    assert v_spot["cash_balance_usdt"] == "100.00000000"
+
+    # USD-M open position without official mark -> quote proxy +22.91999500 with valuation_gap=True
+    usdm_evs = [
+        BookTickerEvent("BINANCE", Market.USDM, "SOLUSDT", Decimal("150"), Decimal("3"), Decimal("150.01"), Decimal("1"), receive_time_utc_ns=base),
+        BookTickerEvent("BINANCE", Market.USDM, "SOLUSDT", Decimal("173"), Decimal("3"), Decimal("173.01"), Decimal("1"), receive_time_utc_ns=base + 5_000_000_000),
+    ]
+    open_fill = [{"side": "BUY", "qty": "1.00", "px": "150.010", "fee_usdt": "0.07500500", "ts_event_ns": str(base)}]
+    v_proxy = compute_independent_valuation(
+        market=Market.USDM,
+        symbol="SOLUSDT",
+        visible_events=usdm_evs,
+        fills=open_fill,
+        starting_usdt=Decimal("1000"),
+        starting_base=Decimal("0"),
+    )
+    assert v_proxy["pnl_usdt"] == "22.91999500"
+    assert v_proxy["cash_balance_usdt"] == "999.92499500"
+    assert v_proxy["unrealized_pnl_usdt"] == "22.99500000"
+    assert v_proxy["valuation_gap"] is True
+    assert v_proxy["official_mark_available"] is False
+
+    # USD-M WITH official MarkPriceEvent -> prioritizes official mark (170.00) and clears valuation_gap
+    mark_ev = MarkPriceEvent(
+        "BINANCE", Market.USDM, "SOLUSDT",
+        mark_price=Decimal("170.00"), index_price=Decimal("170.00"), estimated_settle_price=Decimal("170.00"),
+        funding_rate=Decimal("0.0001"), next_funding_time_ms=(base // 1_000_000) + 28_800_000,
+        receive_time_utc_ns=base + 5_000_000_000,
+    )
+    v_mark = compute_independent_valuation(
+        market=Market.USDM,
+        symbol="SOLUSDT",
+        visible_events=[*usdm_evs, mark_ev],
+        fills=open_fill,
+        starting_usdt=Decimal("1000"),
+        starting_base=Decimal("0"),
+    )
+    assert v_mark["official_mark_available"] is True
+    assert v_mark["valuation_gap"] is False
+    assert v_mark["unrealized_pnl_usdt"] == "19.99000000"
+    assert v_mark["pnl_usdt"] == "19.91499500"
+
+    # USD-M round-trip close + cross-day settled funding + negative fee (maker rebate)
+    midnight_ms = 1_795_824_000_000  # next UTC 00:00:00
+    fund_ev = ReferenceObservationEvent(
+        venue="BINANCE",
+        market=Market.USDM,
+        symbol="SOLUSDT",
+        source_kind="funding_rate",
+        funding_rate_settled=Decimal("0.001"),
+        funding_time_ms=midnight_ms,
+        receive_time_utc_ns=midnight_ms * 1_000_000,
+    )
+    mark_at_midnight = MarkPriceEvent(
+        "BINANCE", Market.USDM, "SOLUSDT",
+        mark_price=Decimal("160.00"), index_price=Decimal("160.00"), estimated_settle_price=Decimal("160.00"),
+        funding_rate=Decimal("0.001"), next_funding_time_ms=midnight_ms + 28_800_000,
+        receive_time_utc_ns=midnight_ms * 1_000_000 - 1_000_000,
+    )
+    close_fill = {
+        "side": "SELL", "qty": "1.00", "px": "165.010", "fee_usdt": "-0.02000000",  # maker rebate!
+        "ts_event_ns": str(midnight_ms * 1_000_000 + 1_000_000),
+    }
+    v_close = compute_independent_valuation(
+        market=Market.USDM,
+        symbol="SOLUSDT",
+        visible_events=[*usdm_evs, mark_at_midnight, fund_ev, fund_ev],  # duplicate funding_time_ms deduplicated!
+        fills=[*open_fill, close_fill],
+        starting_usdt=Decimal("1000"),
+        starting_base=Decimal("0"),
+    )
+    # realized = 15.00, funding = -(1 * 160 * 0.001) = -0.16, fees = 0.075005 - 0.02 = 0.055005
+    # net pnl = 15.00 - 0.16 - 0.055005 = 14.78499500
+    assert v_close["inventory_qty"] == "0.00"
+    assert v_close["realized_pnl_usdt"] == "15.00000000"
+    assert v_close["unrealized_pnl_usdt"] == "0.00000000"
+    assert v_close["funding_pnl_usdt"] == "-0.16000000"
+    assert v_close["fees_paid_usdt"] == "0.05500500"
+    assert v_close["pnl_usdt"] == "14.78499500"
+
+    # Open position with NO available valuation price -> unavailable valuation price, cash still exact
+    v_nopx = compute_independent_valuation(
+        market=Market.USDM,
+        symbol="SOLUSDT",
+        visible_events=[],
+        fills=open_fill,
+        starting_usdt=Decimal("1000"),
+        starting_base=Decimal("0"),
+    )
+    assert v_nopx["valuation_status"] == "UNAVAILABLE_VALUATION_PRICE"
+    assert v_nopx["unrealized_pnl_usdt"] is None
+    assert v_nopx["net_equity_usdt"] is None
+    assert v_nopx["pnl_usdt"] is None
+    assert v_nopx["cash_balance_usdt"] == "999.92499500"
+
+    # Pre-fix v1 run without attempt_id gets explicit provenance warning on get_run
+    with BinanceResearchMCP(tmp_path / "ws_old") as srv:
+        old_dir = srv.store.runs_dir / "run-oldv1"
+        old_dir.mkdir(parents=True, exist_ok=True)
+        (old_dir / "manifest.json").write_text(json.dumps({"schema_version": "bq-backtest-manifest.v1", "run_id": "run-oldv1", "status": "PASSED"}), encoding="utf-8")
+        (old_dir / "metrics.json").write_text(json.dumps({"pnl_usdt": "0"}), encoding="utf-8")
+        got = srv.call_tool("get_run", {"run_id": "run-oldv1"})
+        assert "待复算" in got.get("legacy_provenance_warning", "")

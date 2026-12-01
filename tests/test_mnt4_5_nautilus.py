@@ -1,6 +1,7 @@
 """M-NT4.5 Nautilus E2E & Adversarial Tests (Python 3.13 + candidate bmd2 & rollback rc9)."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 import hashlib
 import json
@@ -22,7 +23,9 @@ from bq_feed.events import (
     BookTickerEvent,
     DepthUpdateEvent,
     Market,
+    MarkPriceEvent,
     OrderBookSnapshotEvent,
+    ReferenceObservationEvent,
     Stream,
     StreamHealthEvent,
     event_to_dict,
@@ -595,3 +598,353 @@ def test_sensitivity_flip_depends_on_uncalibrated_and_capability_manifest(tmp_pa
         cmp_same = srv.call_tool("compare_runs", {"run_ids": [run["run_id"], run["run_id"]]})
         assert cmp_same["all_strictly_comparable"] is True
         assert set(cmp_same["comparisons"][0]["levels"].keys()) == {"input_diff", "decision_diff", "fill_diff", "cash_diff"}
+
+
+def test_as_of_cutoff_exact_three_way_parity_and_warmup_separation(tmp_path: Path) -> None:
+    base = 1_795_800_000_000_000_000
+    events = _spot_events(24, base_ns=base, step_ns=250_000_000)
+    cutoff = base + 4 * 250_000_000  # exactly first 5 quotes
+    perturbed = events[:5] + [
+        event_to_dict(
+            BookTickerEvent(
+                venue="BINANCE",
+                market=Market.SPOT,
+                symbol="BTCUSDT",
+                update_id=999_001,
+                best_bid_price=Decimal("250000"),
+                best_bid_quantity=Decimal("10"),
+                best_ask_price=Decimal("250001"),
+                best_ask_quantity=Decimal("0.01"),
+                receive_time_utc_ns=cutoff + 250_000_000,
+            )
+        )
+    ]
+    with BinanceResearchMCP(tmp_path / "ws") as srv:
+        ds_full = srv.call_tool("freeze_dataset", {"events": events, "market": "SPOT", "symbols": ["BTCUSDT"]})
+        ds_phys = srv.call_tool("freeze_dataset", {"events": events[:5], "market": "SPOT", "symbols": ["BTCUSDT"]})
+        ds_pert = srv.call_tool("freeze_dataset", {"events": perturbed, "market": "SPOT", "symbols": ["BTCUSDT"]})
+        exp = srv.call_tool(
+            "register_experiment",
+            {"hypothesis": "as_of 3-way parity", "candidate_name": "neutral_bbo_imbalance_v1", "symbols": ["BTCUSDT"]},
+        )
+
+        common_kw = {
+            "experiment_id": exp["experiment_id"],
+            "initial_state": {"starting_usdt": "100", "starting_base": "1"},
+            "clock_profile": {"submit_ns": 0, "report_ns": 0},
+        }
+        r_phys = srv.call_tool("run_backtest", {"dataset_id": ds_phys["dataset_id"], **common_kw})
+        r_asof = srv.call_tool("run_backtest", {"dataset_id": ds_full["dataset_id"], "as_of_utc_ns": str(cutoff), **common_kw})
+        r_pert = srv.call_tool("run_backtest", {"dataset_id": ds_pert["dataset_id"], "as_of_utc_ns": str(cutoff), **common_kw})
+
+        assert r_phys["metrics"]["ticks_seen"] == 5
+        assert r_asof["metrics"]["ticks_seen"] == 5
+        assert r_pert["metrics"]["ticks_seen"] == 5
+        assert r_asof["metrics"]["pnl_usdt"] == r_phys["metrics"]["pnl_usdt"] == r_pert["metrics"]["pnl_usdt"]
+        assert r_asof["metrics"]["cash_balance_usdt"] == r_phys["metrics"]["cash_balance_usdt"] == r_pert["metrics"]["cash_balance_usdt"]
+        assert r_asof["metrics"]["inventory_qty"] == r_phys["metrics"]["inventory_qty"] == r_pert["metrics"]["inventory_qty"]
+
+        for kind in ("decisions", "orders", "fills"):
+            a = srv.call_tool("read_artifact", {"run_id": r_phys["run_id"], "kind": kind, "limit": 100})["rows"]
+            b = srv.call_tool("read_artifact", {"run_id": r_asof["run_id"], "kind": kind, "limit": 100})["rows"]
+            c = srv.call_tool("read_artifact", {"run_id": r_pert["run_id"], "kind": kind, "limit": 100})["rows"]
+            if kind == "decisions":
+                norm = lambda rows: [(r["ts_ns"], r["action"], r["reason"]) for r in rows]
+            elif kind == "orders":
+                norm = lambda rows: [(r["ts_submit_ns"], r["side"], r["qty"], r["reason"]) for r in rows]
+            else:
+                norm = lambda rows: [(r["ts_event_ns"], r["side"], r["qty"], r["px"], r["fee_usdt"]) for r in rows]
+            assert norm(a) == norm(b) == norm(c)
+
+        # Warmup separation: warmup ticks update state only, never submit orders or enter evaluation ticks_seen
+        eval_start = base + 4 * 250_000_000
+        ds_warm = srv.call_tool(
+            "freeze_dataset",
+            {
+                "events": events[:10],
+                "market": "SPOT",
+                "symbols": ["BTCUSDT"],
+                "start_utc_ns": str(eval_start),
+                "end_utc_ns": str(base + 10 * 250_000_000),
+                "warmup_ns": str(4 * 250_000_000),
+            },
+        )
+        r_warm = srv.call_tool("run_backtest", {"dataset_id": ds_warm["dataset_id"], **common_kw})
+        assert r_warm["metrics"]["warmup_ticks_seen"] == 4
+        assert r_warm["metrics"]["ticks_seen"] == 6
+        warm_orders = srv.call_tool("read_artifact", {"run_id": r_warm["run_id"], "kind": "orders", "limit": 50})["rows"]
+        assert all(int(o["ts_submit_ns"]) >= eval_start for o in warm_orders)
+
+
+def test_stream_quality_gap_gate_bbo_trade_l2_foreign_gen_snapshot_and_exploratory(tmp_path: Path) -> None:
+    base = 1_795_800_000_000_000_000
+    usdm = [
+        event_to_dict(
+            BookTickerEvent(
+                venue="BINANCE",
+                market=Market.USDM,
+                symbol="SOLUSDT",
+                update_id=i + 1,
+                best_bid_price=Decimal(150 + i),
+                best_bid_quantity=Decimal("3"),
+                best_ask_price=Decimal("150.01") + Decimal(i),
+                best_ask_quantity=Decimal("1"),
+                exchange_event_time_ms=(base + i * 250_000_000) // 1_000_000,
+                exchange_transaction_time_ms=(base + i * 250_000_000) // 1_000_000,
+                receive_time_utc_ns=base + i * 250_000_000,
+            )
+        )
+        for i in range(12)
+    ]
+    with BinanceResearchMCP(tmp_path / "ws") as srv:
+        exp = srv.call_tool(
+            "register_experiment",
+            {
+                "hypothesis": "stream quality gate",
+                "market": "USD_M_PERPETUAL",
+                "symbols": ["SOLUSDT"],
+                "candidate_name": "usdm_isolated_trend_v1",
+                "params": {"order_qty": "1.0"},
+            },
+        )
+        # 1. Bad BBO + active agg_trade + foreign ETHUSDT LIVE + stale connection_generation LIVE -> MUST stay blocked!
+        gap_bbo = event_to_dict(
+            StreamHealthEvent(
+                "BINANCE", Market.USDM, "SOLUSDT", Stream.BOOK_TICKER, "GAP", "review_gap",
+                observed_time_utc_ns=base - 100_000_000, connection_generation=2,
+            )
+        )
+        active_trade = event_to_dict(
+            AggTradeEvent(
+                "BINANCE", Market.USDM, "SOLUSDT", aggregate_trade_id=501,
+                price=Decimal("150.05"), quantity=Decimal("1"), first_trade_id=1, last_trade_id=1,
+                trade_time_ms=base // 1_000_000, buyer_is_maker=False, receive_time_utc_ns=base + 10_000_000,
+            )
+        )
+        live_trade = event_to_dict(
+            StreamHealthEvent(
+                "BINANCE", Market.USDM, "SOLUSDT", Stream.AGG_TRADE, "LIVE", "trade_ok",
+                observed_time_utc_ns=base + 20_000_000, connection_generation=2,
+            )
+        )
+        foreign_live = event_to_dict(
+            StreamHealthEvent(
+                "BINANCE", Market.USDM, "ETHUSDT", Stream.BOOK_TICKER, "LIVE", "eth_ok",
+                observed_time_utc_ns=base + 30_000_000, connection_generation=3,
+            )
+        )
+        stale_gen_live = event_to_dict(
+            StreamHealthEvent(
+                "BINANCE", Market.USDM, "SOLUSDT", Stream.BOOK_TICKER, "LIVE", "old_gen_live",
+                observed_time_utc_ns=base + 40_000_000, connection_generation=1,
+            )
+        )
+        ds_bad = srv.call_tool(
+            "freeze_dataset",
+            {
+                "events": [gap_bbo, active_trade, live_trade, foreign_live, stale_gen_live, *usdm],
+                "market": "USD_M_PERPETUAL",
+                "symbols": ["SOLUSDT", "ETHUSDT"],
+                "dependency_policy": "strict_no_gap",
+            },
+        )
+        r_bad = srv.call_tool("run_backtest", {"dataset_id": ds_bad["dataset_id"], "experiment_id": exp["experiment_id"], "initial_state": {"starting_usdt": "1000"}})
+        assert r_bad["status"] == "INSUFFICIENT_COVERAGE"
+        assert r_bad["metrics"]["orders_count"] == 0
+        assert r_bad["metrics"]["fills_count"] == 0
+        assert r_bad["metrics"]["rejected_unhealthy"] == 12
+        decs_bad = srv.call_tool("read_artifact", {"run_id": r_bad["run_id"], "kind": "decisions"})["rows"]
+        assert all(d["action"] == "BLOCKED_HEALTH" and "book_ticker" in d["reason"] for d in decs_bad)
+
+        # 2. Bad diff_depth + active BBO -> blocked until valid new OrderBookSnapshotEvent recovers L2!
+        snap1 = event_to_dict(
+            OrderBookSnapshotEvent(
+                "BINANCE", Market.USDM, "SOLUSDT", last_update_id=100,
+                bids=((Decimal("150.00"), Decimal("5")),), asks=((Decimal("150.01"), Decimal("5")),),
+                receive_time_utc_ns=base - 200_000_000,
+            )
+        )
+        gap_l2 = event_to_dict(
+            StreamHealthEvent("BINANCE", Market.USDM, "SOLUSDT", Stream.DIFF_DEPTH, "GAP", "l2_drop", observed_time_utc_ns=base - 50_000_000)
+        )
+        snap2_recover = event_to_dict(
+            OrderBookSnapshotEvent(
+                "BINANCE", Market.USDM, "SOLUSDT", last_update_id=200,
+                bids=((Decimal("156.00"), Decimal("5")),), asks=((Decimal("156.01"), Decimal("5")),),
+                receive_time_utc_ns=base + 5 * 250_000_000 + 50_000_000,
+            )
+        )
+        ds_l2 = srv.call_tool(
+            "freeze_dataset",
+            {
+                "events": [snap1, gap_l2, *usdm[:6], snap2_recover, *usdm[6:]],
+                "market": "USD_M_PERPETUAL",
+                "symbols": ["SOLUSDT"],
+                "dependency_policy": "strict_no_gap",
+            },
+        )
+        r_l2 = srv.call_tool("run_backtest", {"dataset_id": ds_l2["dataset_id"], "experiment_id": exp["experiment_id"], "initial_state": {"starting_usdt": "1000"}, "clock_profile": {"submit_ns": 0}})
+        assert r_l2["status"] == "PASSED"
+        assert r_l2["metrics"]["rejected_unhealthy"] == 6  # first 6 blocked while diff_depth GAP
+        assert r_l2["metrics"]["healthy_ticks_seen"] == 6  # last 6 recovered after valid snapshot
+        assert r_l2["metrics"]["orders_count"] >= 1
+        decs_l2 = srv.call_tool("read_artifact", {"run_id": r_l2["run_id"], "kind": "decisions", "limit": 20})["rows"]
+        assert all("diff_depth" in d["reason"] for d in decs_l2[:6])
+        assert r_l2["metrics"]["unhealthy_intervals"][0]["recovered"] is True
+        assert r_l2["metrics"]["unhealthy_intervals"][0]["recovery_reason"] == "valid_snapshot_recovery"
+
+        # 3. Exploratory mode outputs unhealthy_intervals & coverage while recording exploratory_gap_ticks
+        ds_expl = srv.call_tool(
+            "freeze_dataset",
+            {"events": [gap_bbo, *usdm], "market": "USD_M_PERPETUAL", "symbols": ["SOLUSDT"], "dependency_policy": "exploratory"},
+        )
+        r_expl = srv.call_tool("run_backtest", {"dataset_id": ds_expl["dataset_id"], "experiment_id": exp["experiment_id"], "initial_state": {"starting_usdt": "1000"}})
+        assert r_expl["metrics"]["exploratory_gap_ticks"] == 12
+        assert len(r_expl["metrics"]["unhealthy_intervals"]) == 1
+
+
+def test_immutable_attempts_concurrent_runs_and_distinct_initial_capital(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_conc"
+    events = _spot_events(12)
+    with BinanceResearchMCP(ws) as srv:
+        ds = srv.call_tool("freeze_dataset", {"events": events, "market": "SPOT", "symbols": ["BTCUSDT"]})
+        exp = srv.call_tool("register_experiment", {"hypothesis": "immutable attempts", "candidate_name": "neutral_zero_action_v1", "symbols": ["BTCUSDT"]})
+
+        r100 = srv.call_tool("run_backtest", {"dataset_id": ds["dataset_id"], "experiment_id": exp["experiment_id"], "initial_state": {"starting_usdt": "100"}})
+        r200 = srv.call_tool("run_backtest", {"dataset_id": ds["dataset_id"], "experiment_id": exp["experiment_id"], "initial_state": {"starting_usdt": "200"}})
+        r100_retry = srv.call_tool("run_backtest", {"dataset_id": ds["dataset_id"], "experiment_id": exp["experiment_id"], "initial_state": {"starting_usdt": "100"}})
+
+        assert len({r100["run_id"], r200["run_id"], r100_retry["run_id"]}) == 3
+        assert r100["semantic_run_digest"] == r100_retry["semantic_run_digest"]
+        assert r100["semantic_run_digest"] != r200["semantic_run_digest"]
+        assert srv.call_tool("get_run", {"run_id": r100["run_id"]})["metrics"]["starting_usdt"] == "100"
+        assert srv.call_tool("get_run", {"run_id": r200["run_id"]})["metrics"]["starting_usdt"] == "200"
+
+        cmp_cap = srv.call_tool("compare_runs", {"run_ids": [r100["run_id"], r200["run_id"]]})
+        assert cmp_cap["all_strictly_comparable"] is False
+        assert "initial_state" in cmp_cap["comparisons"][0]["config_differences"]
+
+    # Concurrent calls from two independent BinanceResearchMCP connections to the same workspace
+    def _worker(cash: str) -> dict:
+        with BinanceResearchMCP(ws) as s:
+            return s.call_tool("run_backtest", {"dataset_id": ds["dataset_id"], "experiment_id": exp["experiment_id"], "initial_state": {"starting_usdt": cash}})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_worker, "300")
+        f2 = pool.submit(_worker, "400")
+        c1, c2 = f1.result(), f2.result()
+    assert c1["run_id"] != c2["run_id"]
+    with BinanceResearchMCP(ws) as srv:
+        assert srv.call_tool("get_run", {"run_id": c1["run_id"]})["metrics"]["starting_usdt"] == "300"
+        assert srv.call_tool("get_run", {"run_id": c2["run_id"]})["metrics"]["starting_usdt"] == "400"
+
+
+def test_validate_strategy_shared_candidate_ml_block_not_applicable_and_positive_control(tmp_path: Path) -> None:
+    events = _spot_events(26)
+    with BinanceResearchMCP(tmp_path / "ws") as srv:
+        ds_train = srv.call_tool("freeze_dataset", {"events": events[:14], "market": "SPOT", "symbols": ["BTCUSDT"]})
+        ds_full = srv.call_tool("freeze_dataset", {"events": events, "market": "SPOT", "symbols": ["BTCUSDT"]})
+        exp = srv.call_tool(
+            "register_experiment",
+            {
+                "hypothesis": "shared validation",
+                "candidate_name": "nautilus_causal_ml_v1",
+                "splits": {"n_splits": 2, "embargo_ns": 250_000_000},
+                "params": {"order_qty": "0.00020", "entry_threshold": 1e-8},
+            },
+        )
+        # Missing model_id -> BOTH validate_strategy and run_backtest MUST return BLOCKED / MODEL_REQUIRED!
+        val_no_model = srv.call_tool("validate_strategy", {"dataset_id": ds_full["dataset_id"], "experiment_id": exp["experiment_id"]})
+        run_no_model = srv.call_tool("run_backtest", {"dataset_id": ds_full["dataset_id"], "experiment_id": exp["experiment_id"]})
+        assert val_no_model["status"] == "BLOCKED" and val_no_model["code"] == "MODEL_REQUIRED"
+        assert run_no_model["status"] == "BLOCKED" and run_no_model["code"] == "MODEL_REQUIRED"
+
+        # With valid trained model -> passes shared-engine checks, persists validation_id, marks reference NOT_APPLICABLE,
+        # and confirms positive_control_leak_detector catches both future-tail & late-reference leaks!
+        trained = srv.call_tool(
+            "train_model",
+            {"experiment_id": exp["experiment_id"], "dataset_id": ds_train["dataset_id"], "train_build_delay_ns": 500_000_000},
+        )
+        val_ok = srv.call_tool(
+            "validate_strategy",
+            {"dataset_id": ds_full["dataset_id"], "experiment_id": exp["experiment_id"], "model_id": trained["model_id"]},
+        )
+        assert val_ok["status"] == "PASSED"
+        assert val_ok["validation_id"].startswith("val-")
+        assert val_ok["checks"]["late_reference_non_leakage"]["status"] == "NOT_APPLICABLE"
+        assert val_ok["checks"]["positive_control_leak_detector"]["passed"] is True
+        assert val_ok["checks"]["positive_control_leak_detector"]["caught_future_tail_leak"] is True
+        assert val_ok["checks"]["positive_control_leak_detector"]["caught_late_reference_leak"] is True
+        assert val_ok["checks"]["stream_quality_gap_gate"]["passed"] is True
+        # Validation artifact readable by validation_id
+        val_art = srv.call_tool("read_artifact", {"artifact_id": val_ok["validation_id"]})
+        assert val_art["status"] == "OK" and val_art["data"]["validation_id"] == val_ok["validation_id"]
+
+
+def test_frozen_instrument_spec_fill_profile_sensitivity_status_and_delayed_report_position(tmp_path: Path) -> None:
+    base = 1_795_800_000_000_000_000
+    # 1. Frozen exchange_info spec with BREAK status blocks new orders
+    spec_break = event_to_dict(
+        ReferenceObservationEvent(
+            venue="BINANCE",
+            market=Market.SPOT,
+            symbol="BTCUSDT",
+            source_kind="exchange_info",
+            status="VALID",
+            observe_time_utc_ns=base - 1_000_000_000,
+            tick_size=Decimal("0.01"),
+            step_size=Decimal("0.00001"),
+            min_notional=Decimal("5.0"),
+            base_asset="BTC",
+            quote_asset="USDT",
+            trading_status="BREAK",
+            source="frozen_exchange_info_fixture",
+        )
+    )
+    events = _spot_events(10, base_ns=base)
+    with BinanceResearchMCP(tmp_path / "ws") as srv:
+        ds_break = srv.call_tool("freeze_dataset", {"events": [spec_break, *events], "market": "SPOT", "symbols": ["BTCUSDT"]})
+        exp = srv.call_tool("register_experiment", {"hypothesis": "spec & fill & delayed pos", "symbols": ["BTCUSDT"], "params": {"order_qty": "0.00100"}})
+        r_break = srv.call_tool("run_backtest", {"dataset_id": ds_break["dataset_id"], "experiment_id": exp["experiment_id"]})
+        assert r_break["instrument_spec_provenance"]["target_spec_status"] == "measured_frozen_spec"
+        assert r_break["instrument_spec_provenance"]["target_trading_status"] == "BREAK"
+        assert r_break["metrics"]["orders_count"] == 0
+        assert r_break["metrics"]["rejected_unhealthy"] == 10
+
+        # 2. Unsupported fill_profile parameters explicitly blocked
+        ds = srv.call_tool("freeze_dataset", {"events": events, "market": "SPOT", "symbols": ["BTCUSDT"]})
+        bad_fill1 = srv.call_tool("run_backtest", {"dataset_id": ds["dataset_id"], "experiment_id": exp["experiment_id"], "fill_profile": {"queue_position_exact_mbo": True}})
+        assert bad_fill1["status"] == "BLOCKED" and bad_fill1["code"] == "UNSUPPORTED_FILL_PROFILE"
+        bad_fill2 = srv.call_tool("run_backtest", {"dataset_id": ds["dataset_id"], "experiment_id": exp["experiment_id"], "fill_profile": {"additional_impact_ticks": 3}})
+        assert bad_fill2["status"] == "BLOCKED" and bad_fill2["code"] == "UNSUPPORTED_FILL_PROFILE"
+        bad_fill3 = srv.call_tool("run_backtest", {"dataset_id": ds["dataset_id"], "experiment_id": exp["experiment_id"], "fill_profile": {"bar_execution": True}})
+        assert bad_fill3["status"] == "BLOCKED" and bad_fill3["code"] == "UNSUPPORTED_FILL_PROFILE"
+
+        # 3. Supported one_tick_slippage fill_profile actually alters fill price & sensitivity_sweep=False reports NOT_EVALUATED
+        r_def = srv.call_tool("run_backtest", {"dataset_id": ds["dataset_id"], "experiment_id": exp["experiment_id"], "clock_profile": {"submit_ns": 0, "report_ns": 0}, "fill_profile": {"model": "default"}})
+        r_slip = srv.call_tool("run_backtest", {"dataset_id": ds["dataset_id"], "experiment_id": exp["experiment_id"], "clock_profile": {"submit_ns": 0, "report_ns": 0}, "fill_profile": {"model": "one_tick_slippage", "additional_impact_ticks": 1}})
+        assert r_def["metrics"]["sensitivity_evaluation_status"] == "NOT_EVALUATED"
+        assert r_def["metrics"]["depends_on_uncalibrated_params"] is None
+        f_def = srv.call_tool("read_artifact", {"run_id": r_def["run_id"], "kind": "fills"})["rows"]
+        f_slip = srv.call_tool("read_artifact", {"run_id": r_slip["run_id"], "kind": "fills"})["rows"]
+        assert Decimal(f_slip[0]["px"]) == Decimal(f_def[0]["px"]) + Decimal("0.01")
+
+        # 4. Differential test: venue real position vs strategy-known (report-delayed) position!
+        # Tick 0 (t0): strong BUY signal; Tick 1 (t0 + 250ms): strong SELL signal.
+        # With report_ns=10ms -> strategy receives BUY fill report before t0+250ms -> submits SELL (2 fills).
+        # With report_ns=400ms -> at t0+250ms venue IS long, but strategy-known position is STILL 0 -> NO SELL (1 fill)!
+        two_ticks = [
+            event_to_dict(BookTickerEvent("BINANCE", Market.SPOT, "BTCUSDT", Decimal("95000.00"), Decimal("5"), Decimal("95001.00"), Decimal("0.2"), update_id=1, receive_time_utc_ns=base)),
+            event_to_dict(BookTickerEvent("BINANCE", Market.SPOT, "BTCUSDT", Decimal("95010.00"), Decimal("0.2"), Decimal("95011.00"), Decimal("5"), update_id=2, receive_time_utc_ns=base + 250_000_000)),
+        ]
+        ds_diff = srv.call_tool("freeze_dataset", {"events": two_ticks, "market": "SPOT", "symbols": ["BTCUSDT"]})
+        r_fast_rep = srv.call_tool("run_backtest", {"dataset_id": ds_diff["dataset_id"], "experiment_id": exp["experiment_id"], "clock_profile": {"submit_ns": 0, "report_ns": 10_000_000}})
+        r_slow_rep = srv.call_tool("run_backtest", {"dataset_id": ds_diff["dataset_id"], "experiment_id": exp["experiment_id"], "clock_profile": {"submit_ns": 0, "report_ns": 400_000_000}})
+        assert r_fast_rep["metrics"]["fills_count"] == 2
+        assert r_slow_rep["metrics"]["fills_count"] == 1
+        assert r_slow_rep["metrics"]["pending_reports_after_cutoff_count"] == 1
+        d_slow = srv.call_tool("read_artifact", {"run_id": r_slow_rep["run_id"], "kind": "decisions"})["rows"]
+        # At tick 2, venue_pos_qty was already 0.00100 while strategy_visible_pos_qty remained 0!
+        assert Decimal(d_slow[1]["venue_pos_qty"]) == Decimal("0.00100")
+        assert Decimal(d_slow[1]["strategy_visible_pos_qty"]) == Decimal("0")
+        assert d_slow[1]["action"] == "HOLD"

@@ -34,7 +34,7 @@ from bq_feed.events import (
 from bq_feature.engine import FeatureEngine, FeatureState, FeatureVector
 from bq_model.bundle import DEFAULT_FEATURES, ModelBundle, TrainReport, fit_walk_forward_model
 
-from .custom_data import BmdLiquidationData
+from .custom_data import BmdLiquidationData, BmdStreamQualityData
 
 
 class CausalCutoffError(RuntimeError):
@@ -228,6 +228,28 @@ class CausalFeatureBridge:
             order_trade_time_ms=liq.order_trade_time_ms,
         )
         self.engine.update(self.state, ev)
+
+    def on_stream_quality(self, quality: BmdStreamQualityData) -> None:
+        """Consume BmdStreamQualityData decoupled from InstrumentStatus and update per-stream health."""
+        ev_market = Market(quality.market)
+        if not self._matches_target(ev_market, quality.symbol, f"{quality.market}:{quality.symbol}"):
+            return
+        sym_state = self.state.get(self.market, self.symbol)
+        was_healthy = sym_state.health_valid
+        ev = StreamHealthEvent(
+            venue="BINANCE",
+            market=ev_market,
+            symbol=quality.symbol,
+            stream=Stream(quality.stream),
+            status=quality.status,
+            reason=quality.reason,
+            observed_time_utc_ns=int(quality.observed_time_utc_ns),
+            delivery_seq=int(quality.delivery_seq),
+            connection_generation=quality.connection_generation,
+        )
+        self.engine.on_health(self.state, ev)
+        if sym_state.health_valid != was_healthy:
+            self.epoch_id += 1
 
     def on_status(self, status: InstrumentStatus) -> None:
         ev_market, ev_symbol = _parse_nautilus_instrument_id(status.instrument_id)

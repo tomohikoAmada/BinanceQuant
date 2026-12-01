@@ -16,7 +16,7 @@ from .backtest_runner import (
     run_backtest,
     validate_strategy,
 )
-from .datasets import freeze_dataset, inspect_datasets
+from .datasets import DatasetIntegrityError, freeze_dataset, inspect_datasets
 from .experiments import (
     get_experiment,
     list_experiments,
@@ -24,7 +24,12 @@ from .experiments import (
     select_experiment,
 )
 from .features_models import export_features, train_model_for_experiment
-from .store import JobConflictError, ResearchWorkspaceStore, RevisionConflictError
+from .store import (
+    JobConflictError,
+    ResearchWorkspaceStore,
+    RevisionConflictError,
+    RunImmutabilityError,
+)
 
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2024-11-05")
 MAX_RESPONSE_BYTES = 65_536
@@ -105,6 +110,8 @@ RESEARCH_TOOL_SPECS: list[dict[str, Any]] = [
             {
                 "dataset_id": {"type": "string"},
                 "dataset_digest": {"type": "string"},
+                "events_file_sha256": {"type": "string"},
+                "events_semantic_sha256": {"type": "string"},
                 "event_count": {"type": "integer"},
                 "clock_policy": {"type": "string"},
                 "artifact_rel_path": {"type": "string"},
@@ -261,22 +268,30 @@ RESEARCH_TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "validate_strategy",
-        "description": "Run AST audit, stream capability parity, prefix-at-T causality, late-reference, and symbol-swap checks.",
+        "description": "Run AST audit, stream capability parity, model check, shared-engine prefix-at-T causality, GAP gate, late-reference, symbol-swap, and positive-control checks.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "candidate_id": {"type": "string"},
                 "dataset_id": {"type": "string"},
                 "experiment_id": {"type": "string"},
+                "model_id": {"type": "string"},
                 "capability_profile": {"type": "string"},
                 "split_index": {"type": "integer"},
                 "declarative_source": {"type": "string"},
+                "clock_profile": {"type": ["object", "string"]},
+                "cost_profile": {"type": ["object", "string"]},
+                "fill_profile": {"type": ["object", "string"]},
+                "initial_state": {"type": "object"},
+                "as_of_utc_ns": {"type": ["integer", "string"]},
+                "seed": {"type": "integer"},
             },
             "required": ["dataset_id"],
             "additionalProperties": False,
         },
         "outputSchema": _output_schema(
             {
+                "validation_id": {"type": "string"},
                 "checks": {"type": "object"},
                 "candidate_id": {"type": "string"},
                 "dataset_id": {"type": "string"},
@@ -616,9 +631,16 @@ class BinanceResearchMCP:
                     candidate_id=args.get("candidate_id"),
                     dataset_id=args.get("dataset_id"),
                     experiment_id=args.get("experiment_id"),
+                    model_id=args.get("model_id"),
                     capability_profile=args.get("capability_profile"),
                     split_index=_opt_int(args.get("split_index"), "split_index"),
                     declarative_source=args.get("declarative_source"),
+                    clock_profile=args.get("clock_profile"),
+                    cost_profile=args.get("cost_profile", "scenario-20261130-v1"),
+                    fill_profile=args.get("fill_profile"),
+                    initial_state=args.get("initial_state"),
+                    as_of_utc_ns=_opt_int(args.get("as_of_utc_ns"), "as_of_utc_ns"),
+                    seed=int(args.get("seed", 42)),
                 )
             elif name == "run_backtest":
                 res = run_backtest(
@@ -695,6 +717,20 @@ class BinanceResearchMCP:
                 "code": "NOT_FOUND",
                 "reason": str(exc),
                 "next_action": "Verify dataset_id/experiment_id/model_id/run_id/job_id",
+            }
+        except DatasetIntegrityError as exc:
+            res = {
+                "status": "BLOCKED",
+                "code": "FROZEN_DATASET_TAMPERED",
+                "reason": str(exc),
+                "next_action": "Re-freeze immutable dataset from verified raw source",
+            }
+        except RunImmutabilityError as exc:
+            res = {
+                "status": "CONFLICT",
+                "code": "RUN_IMMUTABILITY_CONFLICT",
+                "reason": str(exc),
+                "next_action": "Retry execution to allocate a fresh immutable attempt",
             }
         except ValueError as exc:
             res = {

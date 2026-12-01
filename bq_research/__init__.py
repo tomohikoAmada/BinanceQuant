@@ -9,7 +9,8 @@ from .backtest_runner import (
     run_backtest,
     validate_strategy,
 )
-from .datasets import freeze_dataset, inspect_datasets, load_frozen_dataset
+from .clocks import ResolvedEventClock, event_visible_ns, resolve_event_clock
+from .datasets import DatasetIntegrityError, freeze_dataset, inspect_datasets, load_frozen_dataset
 from .experiments import (
     CANDIDATE_REGISTRY,
     get_experiment,
@@ -24,18 +25,30 @@ from .features_models import (
     train_model_for_experiment,
 )
 from .mcp_server import BinanceResearchMCP, InvalidParamsError, RESEARCH_TOOL_SPECS
-from .store import JobConflictError, ResearchWorkspaceStore, RevisionConflictError, canonical_digest
+from .store import (
+    JobConflictError,
+    ResearchWorkspaceStore,
+    RevisionConflictError,
+    RunImmutabilityError,
+    canonical_digest,
+)
+from .valuation import compute_independent_valuation
 
 __all__ = [
     "BinanceResearchMCP",
     "CANDIDATE_REGISTRY",
+    "DatasetIntegrityError",
     "InvalidParamsError",
     "JobConflictError",
     "RESEARCH_TOOL_SPECS",
     "ResearchWorkspaceStore",
+    "ResolvedEventClock",
     "RevisionConflictError",
+    "RunImmutabilityError",
     "canonical_digest",
     "compare_runs",
+    "compute_independent_valuation",
+    "event_visible_ns",
     "export_features",
     "freeze_dataset",
     "get_experiment",
@@ -49,6 +62,7 @@ __all__ = [
     "load_scenario_profile",
     "read_artifact",
     "register_experiment",
+    "resolve_event_clock",
     "run_backtest",
     "select_experiment",
     "train_model_for_experiment",

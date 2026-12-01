@@ -1,5 +1,5 @@
 {
-  "aligned_digest": "fe49c6a447571b63469241bf263bb6dda8c4b66f74b46dd238620d0953b9eb24",
+  "aligned_digest": "3f97beeffafd30df3e9b4378e5dfd99d78a6a488d8e4f8d7259bbdd172766694",
   "app_name": "BinanceResearchWorkbench",
   "endpoints_catalog": [
     {
@@ -4148,6 +4148,12 @@
           "event_count": {
             "type": "integer"
           },
+          "events_file_sha256": {
+            "type": "string"
+          },
+          "events_semantic_sha256": {
+            "type": "string"
+          },
           "next_action": {
             "type": "string"
           },
@@ -4649,18 +4655,36 @@
       "ui_entrypoint": "ResearchWorkspacePage -> Purged+Embargoed Walk-Forward Training"
     },
     {
-      "description": "Run AST audit, stream capability parity, prefix-at-T causality, late-reference, and symbol-swap checks.",
+      "description": "Run AST audit, stream capability parity, model check, shared-engine prefix-at-T causality, GAP gate, late-reference, symbol-swap, and positive-control checks.",
       "execution_modes": [
         "research_sim"
       ],
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "as_of_utc_ns": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
           "candidate_id": {
             "type": "string"
           },
           "capability_profile": {
             "type": "string"
+          },
+          "clock_profile": {
+            "type": [
+              "object",
+              "string"
+            ]
+          },
+          "cost_profile": {
+            "type": [
+              "object",
+              "string"
+            ]
           },
           "dataset_id": {
             "type": "string"
@@ -4670,6 +4694,21 @@
           },
           "experiment_id": {
             "type": "string"
+          },
+          "fill_profile": {
+            "type": [
+              "object",
+              "string"
+            ]
+          },
+          "initial_state": {
+            "type": "object"
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "seed": {
+            "type": "integer"
           },
           "split_index": {
             "type": "integer"
@@ -4706,6 +4745,9 @@
             "type": "string"
           },
           "status": {
+            "type": "string"
+          },
+          "validation_id": {
             "type": "string"
           }
         },

@@ -48,6 +48,10 @@ class RevisionConflictError(ValueError):
     """Raised when optimistic active-selection revision does not match current workspace revision."""
 
 
+class RunImmutabilityError(ValueError):
+    """Raised when attempting to overwrite an already published immutable run directory or index row."""
+
+
 class ResearchWorkspaceStore:
     """Self-contained portable research workspace managing datasets, experiments, jobs, and runs."""
 
@@ -81,7 +85,16 @@ class ResearchWorkspaceStore:
         self.models_dir = self.experiments_root / "models"
         self.runs_dir = self.experiments_root / "runs"
         self.jobs_dir = self.experiments_root / "jobs"
-        for d in (self.datasets_dir, self.experiments_dir, self.features_dir, self.models_dir, self.runs_dir, self.jobs_dir):
+        self.validations_dir = self.experiments_root / "validations"
+        for d in (
+            self.datasets_dir,
+            self.experiments_dir,
+            self.features_dir,
+            self.models_dir,
+            self.runs_dir,
+            self.jobs_dir,
+            self.validations_dir,
+        ):
             d.mkdir(parents=True, exist_ok=True)
 
         self._write_workspace_json()
@@ -234,27 +247,38 @@ class ResearchWorkspaceStore:
         """Create a new job or return existing idempotent job; raises JobConflictError on mutated inputs."""
         req_digest = canonical_digest({"tool": tool_name, "payload": request_payload})
         now = datetime.now(timezone.utc).isoformat()
-        if request_key:
-            row = self._conn.execute("SELECT * FROM jobs WHERE request_key = ?", (request_key,)).fetchone()
-            if row is not None:
-                if str(row["semantic_request_digest"]) != req_digest:
-                    raise JobConflictError(
-                        f"request_key '{request_key}' reused with different semantic inputs "
-                        f"({row['semantic_request_digest']} != {req_digest})"
-                    )
-                return dict(row), True
+        c = self._conn
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            if request_key:
+                row = c.execute("SELECT * FROM jobs WHERE request_key = ?", (request_key,)).fetchone()
+                if row is not None:
+                    c.execute("COMMIT")
+                    if str(row["semantic_request_digest"]) != req_digest:
+                        raise JobConflictError(
+                            f"request_key '{request_key}' reused with different semantic inputs "
+                            f"({row['semantic_request_digest']} != {req_digest})"
+                        )
+                    return dict(row), True
 
-        job_id = f"job-{req_digest[:12]}-{uuid4().hex[:6]}"
-        self._conn.execute(
-            """
-            INSERT INTO jobs (
-                job_id, tool_name, request_key, semantic_request_digest, status, stage,
-                rows_in, rows_processed, created_at_utc, updated_at_utc
-            ) VALUES (?, ?, ?, ?, 'queued', 'initialized', 0, 0, ?, ?)
-            """,
-            (job_id, tool_name, request_key, req_digest, now, now),
-        )
-        job = dict(self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone())
+            job_id = f"job-{req_digest[:12]}-{uuid4().hex[:6]}"
+            c.execute(
+                """
+                INSERT INTO jobs (
+                    job_id, tool_name, request_key, semantic_request_digest, status, stage,
+                    rows_in, rows_processed, created_at_utc, updated_at_utc
+                ) VALUES (?, ?, ?, ?, 'queued', 'initialized', 0, 0, ?, ?)
+                """,
+                (job_id, tool_name, request_key, req_digest, now, now),
+            )
+            job = dict(c.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone())
+            c.execute("COMMIT")
+        except Exception:
+            try:
+                c.execute("ROLLBACK")
+            except sqlite3.OperationalError:
+                pass
+            raise
         atomic_write_json(self.jobs_dir / job_id / "state.json", job)
         return job, False
 
@@ -329,6 +353,14 @@ class ResearchWorkspaceStore:
         except ValueError:
             return str(p)
 
+    def publish_attempt_dir(self, staging_dir: Path, run_id: str) -> Path:
+        """Atomically publish a completed staging attempt directory into runs/<run_id> without overwriting."""
+        final_dir = self.runs_dir / run_id
+        if final_dir.exists():
+            raise RunImmutabilityError(f"Immutable run directory already exists for run_id '{run_id}'")
+        staging_dir.rename(final_dir)
+        return final_dir
+
     def register_run(
         self,
         *,
@@ -344,19 +376,30 @@ class ResearchWorkspaceStore:
         manifest_rel_path: str,
     ) -> None:
         now = datetime.now(timezone.utc).isoformat()
-        self._conn.execute(
-            """
-            INSERT INTO runs_index (
-                run_id, experiment_id, candidate_id, dataset_id, market, symbol,
-                status, engine, semantic_run_digest, manifest_rel_path, created_at_utc
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(run_id) DO UPDATE SET
-                status = excluded.status,
-                semantic_run_digest = excluded.semantic_run_digest,
-                manifest_rel_path = excluded.manifest_rel_path
-            """,
-            (run_id, experiment_id, candidate_id, dataset_id, market, symbol, status, engine, semantic_run_digest, manifest_rel_path, now),
-        )
+        try:
+            self._conn.execute(
+                """
+                INSERT INTO runs_index (
+                    run_id, experiment_id, candidate_id, dataset_id, market, symbol,
+                    status, engine, semantic_run_digest, manifest_rel_path, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    experiment_id,
+                    candidate_id,
+                    dataset_id,
+                    market,
+                    symbol,
+                    status,
+                    engine,
+                    semantic_run_digest,
+                    manifest_rel_path,
+                    now,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise RunImmutabilityError(f"Immutable run_id '{run_id}' already registered in runs_index") from exc
 
     def list_runs_rows(
         self,
@@ -401,6 +444,7 @@ __all__ = [
     "JobConflictError",
     "ResearchWorkspaceStore",
     "RevisionConflictError",
+    "RunImmutabilityError",
     "WorkspaceRoots",
     "atomic_write_bytes",
     "atomic_write_json",

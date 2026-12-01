@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from dataclasses import asdict, replace
 from decimal import Decimal
+import hashlib
 import json
 from pathlib import Path
+import shutil
 from typing import Any, Iterable
+from uuid import uuid4
 
 from bq_feed.events import (
     FeedEvent,
@@ -17,7 +20,12 @@ from bq_feed.events import (
     event_to_dict,
 )
 
-from .store import ResearchWorkspaceStore, atomic_write_json, canonical_digest
+from .clocks import resolve_event_clock
+from .store import ResearchWorkspaceStore, atomic_write_bytes, atomic_write_json, canonical_digest
+
+
+class DatasetIntegrityError(ValueError):
+    """Raised when a frozen dataset fails file byte SHA-256 or semantic content verification."""
 
 
 def _resolve_source_path(store: ResearchWorkspaceStore, source_id: str | None) -> Path:
@@ -219,6 +227,10 @@ def _event_matches(
     streams: set[str] | None,
     start_ns: int | None,
     end_ns: int | None,
+    clock_policy: str = "recorder_receive_utc_ns",
+    strict_clock: bool = True,
+    counters: dict[str, int] | None = None,
+    clock_quality_counts: dict[str, int] | None = None,
 ) -> bool:
     if market is not None and ev.market != market:
         return False
@@ -226,12 +238,23 @@ def _event_matches(
         return False
     if streams is not None and ev.stream.value not in streams:
         return False
-    ts = ev.observed_time_utc_ns if isinstance(ev, StreamHealthEvent) else getattr(ev, "receive_time_utc_ns", None)
-    if ts is not None:
-        if start_ns is not None and ts < start_ns:
+    clk = resolve_event_clock(ev, clock_policy=clock_policy)
+    if clk.visible_ns is None:
+        if counters is not None:
+            counters["excluded_unknown_clock"] = counters.get("excluded_unknown_clock", 0) + 1
+        if strict_clock or start_ns is not None or end_ns is not None:
             return False
-        if end_ns is not None and ts >= end_ns:
+    else:
+        if start_ns is not None and clk.visible_ns < start_ns:
+            if counters is not None:
+                counters["excluded_out_of_window"] = counters.get("excluded_out_of_window", 0) + 1
             return False
+        if end_ns is not None and clk.visible_ns >= end_ns:
+            if counters is not None:
+                counters["excluded_out_of_window"] = counters.get("excluded_out_of_window", 0) + 1
+            return False
+    if clock_quality_counts is not None:
+        clock_quality_counts[clk.clock_quality] = clock_quality_counts.get(clk.clock_quality, 0) + 1
     return True
 
 
@@ -263,6 +286,9 @@ def freeze_dataset(
     source_kind = "inline_events"
     resolved_revision = revision_id or "inline-v1"
     missing_chunks = 0
+    strict_clock = not str(dependency_policy).startswith("exploratory")
+    filter_counters: dict[str, int] = {"excluded_unknown_clock": 0, "excluded_out_of_window": 0}
+    clock_quality_counts: dict[str, int] = {}
 
     if vision_rows is not None:
         from bq_feed.replay import parse_vision_agg_trade, parse_vision_book_ticker
@@ -277,13 +303,35 @@ def freeze_dataset(
                 ev: FeedEvent = replace(parse_vision_book_ticker(dict(row), market=mkt, symbol=sym), delivery_seq=seq)
             else:
                 ev = replace(parse_vision_agg_trade(dict(row), market=mkt, symbol=sym), delivery_seq=seq)
-            if _event_matches(ev, market=mkt, symbols=sym_set, streams=strm_set, start_ns=query_start, end_ns=end_utc_ns):
+            if _event_matches(
+                ev,
+                market=mkt,
+                symbols=sym_set,
+                streams=strm_set,
+                start_ns=query_start,
+                end_ns=end_utc_ns,
+                clock_policy=clock_policy,
+                strict_clock=strict_clock,
+                counters=filter_counters,
+                clock_quality_counts=clock_quality_counts,
+            ):
                 frozen_events.append(ev)
     elif events is not None:
         source_kind = "inline_events"
         for raw_ev in events:
             ev = event_from_dict(raw_ev)
-            if _event_matches(ev, market=mkt, symbols=sym_set, streams=strm_set, start_ns=query_start, end_ns=end_utc_ns):
+            if _event_matches(
+                ev,
+                market=mkt,
+                symbols=sym_set,
+                streams=strm_set,
+                start_ns=query_start,
+                end_ns=end_utc_ns,
+                clock_policy=clock_policy,
+                strict_clock=strict_clock,
+                counters=filter_counters,
+                clock_quality_counts=clock_quality_counts,
+            ):
                 frozen_events.append(ev)
     else:
         src_path = _resolve_source_path(store, source_id)
@@ -340,7 +388,18 @@ def freeze_dataset(
         elif source_kind == "inline_events_file":
             refs = []
             for ev in _iter_inline_file_events(src_path):
-                if _event_matches(ev, market=mkt, symbols=sym_set, streams=strm_set, start_ns=query_start, end_ns=end_utc_ns):
+                if _event_matches(
+                    ev,
+                    market=mkt,
+                    symbols=sym_set,
+                    streams=strm_set,
+                    start_ns=query_start,
+                    end_ns=end_utc_ns,
+                    clock_policy=clock_policy,
+                    strict_clock=strict_clock,
+                    counters=filter_counters,
+                    clock_quality_counts=clock_quality_counts,
+                ):
                     frozen_events.append(ev)
         else:
             refs = []
@@ -356,7 +415,7 @@ def freeze_dataset(
                     "next_action": "Prefetch required partitions with manage_local_cache",
                 }
             try:
-                frozen_events = read_recorder_events(
+                raw_loaded = read_recorder_events(
                     refs,
                     market_filter={mkt},
                     symbol_filter=sym_set,
@@ -372,6 +431,22 @@ def freeze_dataset(
                     "reason": str(exc),
                     "next_action": "Re-download corrupted chunk via Recorder MCP",
                 }
+            frozen_events = [
+                ev
+                for ev in raw_loaded
+                if _event_matches(
+                    ev,
+                    market=mkt,
+                    symbols=sym_set,
+                    streams=strm_set,
+                    start_ns=query_start,
+                    end_ns=end_utc_ns,
+                    clock_policy=clock_policy,
+                    strict_clock=strict_clock,
+                    counters=filter_counters,
+                    clock_quality_counts=clock_quality_counts,
+                )
+            ]
             for r in refs:
                 chunk_meta.append(
                     {
@@ -403,7 +478,10 @@ def freeze_dataset(
             )
 
     encoded_rows = [event_to_dict(ev) for ev in frozen_events]
-    events_content_hash = canonical_digest(encoded_rows)
+    events_semantic_sha256 = canonical_digest(encoded_rows)
+    events_bytes = ("\n".join(json.dumps(r, sort_keys=True) for r in encoded_rows) + ("\n" if encoded_rows else "")).encode("utf-8")
+    events_file_sha256 = hashlib.sha256(events_bytes).hexdigest()
+
     identity_payload = {
         "source_kind": source_kind,
         "revision_id": resolved_revision,
@@ -416,19 +494,16 @@ def freeze_dataset(
         "clock_policy": clock_policy,
         "dependency_policy": dependency_policy,
         "chunks": chunk_meta,
-        "events_content_hash": events_content_hash,
+        "events_content_hash": events_semantic_sha256,
     }
     dataset_digest = canonical_digest(identity_payload)
     dataset_id = f"ds-{dataset_digest[:16]}"
     ds_dir = store.datasets_dir / dataset_id
-    ds_dir.mkdir(parents=True, exist_ok=True)
-
     events_rel = f"datasets/{dataset_id}/events.jsonl"
-    events_bytes = ("\n".join(json.dumps(r, sort_keys=True) for r in encoded_rows) + ("\n" if encoded_rows else "")).encode("utf-8")
-    (ds_dir / "events.jsonl").write_bytes(events_bytes)
 
     manifest = {
         "schema_version": "bq-dataset-manifest.v1",
+        "integrity_schema": "dual_sha256_v2",
         "dataset_id": dataset_id,
         "dataset_digest": dataset_digest,
         "source_kind": source_kind,
@@ -443,46 +518,125 @@ def freeze_dataset(
         "warmup_ns": str(warmup_ns),
         "clock_policy": clock_policy,
         "dependency_policy": dependency_policy,
+        "clock_quality_counts": dict(sorted(clock_quality_counts.items())),
+        "excluded_unknown_clock_count": int(filter_counters["excluded_unknown_clock"]),
+        "excluded_out_of_window_count": int(filter_counters["excluded_out_of_window"]),
         "chunk_count": len(chunk_meta),
         "missing_chunks": missing_chunks,
         "event_count": len(frozen_events),
         "gap_intervals": gap_intervals,
         "chunks": chunk_meta,
         "events_rel_path": events_rel,
-        "events_sha256": events_content_hash,
+        "events_bytes": len(events_bytes),
+        "events_file_sha256": events_file_sha256,
+        "events_semantic_sha256": events_semantic_sha256,
+        "events_sha256": events_semantic_sha256,
     }
-    manifest_sha = atomic_write_json(ds_dir / "manifest.json", manifest)
+
+    if (ds_dir / "manifest.json").is_file() and (ds_dir / "events.jsonl").is_file():
+        # Verify existing immutable dataset directory matches before reusing
+        existing_manifest, _ = load_frozen_dataset(store, dataset_id, verify_integrity=True)
+        if existing_manifest.get("events_semantic_sha256", existing_manifest.get("events_sha256")) != events_semantic_sha256:
+            raise DatasetIntegrityError(f"Existing frozen dataset '{dataset_id}' content mismatch against new freeze")
+        manifest_sha = hashlib.sha256((ds_dir / "manifest.json").read_bytes()).hexdigest()
+    else:
+        staging_dir = store.datasets_dir / f".staging_{dataset_id}_{uuid4().hex[:8]}"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            atomic_write_bytes(staging_dir / "events.jsonl", events_bytes)
+            manifest_sha = atomic_write_json(staging_dir / "manifest.json", manifest)
+            try:
+                staging_dir.rename(ds_dir)
+            except OSError:
+                # Concurrent freeze of identical immutable dataset_id: verify published copy & discard staging
+                if (ds_dir / "manifest.json").is_file():
+                    load_frozen_dataset(store, dataset_id, verify_integrity=True)
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                    manifest_sha = hashlib.sha256((ds_dir / "manifest.json").read_bytes()).hexdigest()
+                else:
+                    raise
+        except Exception:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+
     manifest["manifest_sha256"] = manifest_sha
     return {
         "status": "FROZEN",
         "dataset_id": dataset_id,
         "dataset_digest": dataset_digest,
         "manifest_sha256": manifest_sha,
+        "events_file_sha256": events_file_sha256,
+        "events_semantic_sha256": events_semantic_sha256,
         "source_kind": source_kind,
         "observed_symbols": observed_symbols,
         "observed_streams": observed_streams,
         "event_count": len(frozen_events),
         "gap_intervals_count": len(gap_intervals),
+        "excluded_unknown_clock_count": int(filter_counters["excluded_unknown_clock"]),
+        "excluded_out_of_window_count": int(filter_counters["excluded_out_of_window"]),
         "clock_policy": clock_policy,
         "dependency_policy": dependency_policy,
         "manifest_rel_path": f"datasets/{dataset_id}/manifest.json",
     }
 
 
-def load_frozen_dataset(store: ResearchWorkspaceStore, dataset_id: str) -> tuple[dict[str, Any], list[FeedEvent]]:
+def load_frozen_dataset(
+    store: ResearchWorkspaceStore,
+    dataset_id: str,
+    *,
+    verify_integrity: bool = True,
+) -> tuple[dict[str, Any], list[FeedEvent]]:
     ds_dir = store.datasets_dir / dataset_id
     mpath = ds_dir / "manifest.json"
     if not mpath.is_file():
         raise FileNotFoundError(f"Unknown dataset_id '{dataset_id}' (missing {mpath})")
     manifest = json.loads(mpath.read_text(encoding="utf-8"))
     epath = ds_dir / "events.jsonl"
-    raw_lines = [ln for ln in epath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if not epath.is_file():
+        raise DatasetIntegrityError(f"Frozen dataset '{dataset_id}' missing events file: {epath}")
+    raw_bytes = epath.read_bytes()
+    actual_file_sha = hashlib.sha256(raw_bytes).hexdigest()
+    raw_lines = [ln for ln in raw_bytes.decode("utf-8").splitlines() if ln.strip()]
     decoded = [json.loads(ln) for ln in raw_lines]
+    actual_semantic_sha = canonical_digest(decoded)
+
+    if verify_integrity:
+        expected_file_sha = manifest.get("events_file_sha256")
+        expected_semantic_sha = manifest.get("events_semantic_sha256") or manifest.get("events_sha256")
+        expected_count = manifest.get("event_count")
+        if expected_file_sha is None and expected_semantic_sha is None:
+            raise DatasetIntegrityError(
+                f"Frozen dataset '{dataset_id}' manifest has neither events_file_sha256 nor events_sha256; cannot verify"
+            )
+        if expected_file_sha is not None and actual_file_sha != str(expected_file_sha):
+            raise DatasetIntegrityError(
+                f"Frozen dataset '{dataset_id}' file byte SHA-256 mismatch: "
+                f"expected={expected_file_sha}, actual={actual_file_sha}"
+            )
+        if expected_semantic_sha is not None and actual_semantic_sha != str(expected_semantic_sha):
+            raise DatasetIntegrityError(
+                f"Frozen dataset '{dataset_id}' semantic content SHA-256 mismatch: "
+                f"expected={expected_semantic_sha}, actual={actual_semantic_sha}"
+            )
+        if expected_count is not None and len(decoded) != int(expected_count):
+            raise DatasetIntegrityError(
+                f"Frozen dataset '{dataset_id}' event_count mismatch: "
+                f"expected={expected_count}, actual={len(decoded)}"
+            )
+        manifest["integrity_verification"] = {
+            "status": "VERIFIED" if expected_file_sha is not None else "VERIFIED_LEGACY_SEMANTIC_ONLY",
+            "file_sha256_checked": expected_file_sha is not None,
+            "semantic_sha256_checked": expected_semantic_sha is not None,
+            "actual_file_sha256": actual_file_sha,
+            "actual_semantic_sha256": actual_semantic_sha,
+        }
+
     events = [event_from_dict(d) for d in decoded]
     return manifest, events
 
 
 __all__ = [
+    "DatasetIntegrityError",
     "freeze_dataset",
     "inspect_datasets",
     "load_frozen_dataset",

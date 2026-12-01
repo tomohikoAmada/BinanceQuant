@@ -28,8 +28,22 @@ def _event_ts_ns(
     strict_receive_time: bool = False,
     allow_proxy_epoch_zero: bool = False,
 ) -> int | None:
-    if ev.receive_time_utc_ns is not None:
-        return ev.receive_time_utc_ns
+    if isinstance(ev, ReferenceObservationEvent):
+        recv = ev.receive_time_utc_ns if (ev.receive_time_utc_ns is not None and ev.receive_time_utc_ns > 0) else None
+        obs = ev.observe_time_utc_ns if (ev.observe_time_utc_ns is not None and ev.observe_time_utc_ns > 0) else None
+        if recv is not None and obs is not None:
+            return max(int(recv), int(obs))
+        if recv is not None:
+            return int(recv)
+        if obs is not None:
+            return int(obs)
+        if strict_receive_time:
+            return None
+        if ev.source_time_ms is not None and ev.source_time_ms > 0:
+            return int(ev.source_time_ms) * 1_000_000
+        return 0 if allow_proxy_epoch_zero else None
+    if ev.receive_time_utc_ns is not None and ev.receive_time_utc_ns > 0:
+        return int(ev.receive_time_utc_ns)
     if strict_receive_time:
         return None
     exch = (
@@ -330,9 +344,18 @@ class FeatureEngine:
                 st.best_bid_price = st.best_bid_qty = st.best_ask_price = st.best_ask_qty = None
                 st.rolling_ofi.clear()
                 return self.snapshot(state, event.market, event.symbol, event.delivery_seq, ts_ns)
+            # An ordinary BookTickerEvent must NOT silently clear an explicit GAP/CLOSED/STOPPED block;
+            # only an explicit LIVE recovery event heals a GAP stream.
+            bt_reason = st.stream_reasons.get(Stream.BOOK_TICKER, "OK")
+            if st.stream_health.get(Stream.BOOK_TICKER, True) is False and bt_reason.startswith(
+                ("GAP:", "CLOSED:", "STOPPED:", "QUALITY_FLAG")
+            ):
+                st.health_valid = False
+                return self.snapshot(state, event.market, event.symbol, event.delivery_seq, ts_ns)
             st.stream_health[Stream.BOOK_TICKER] = True
+            st.had_book_before = True
             if not st.stream_reasons.get(Stream.DIFF_DEPTH, "OK").startswith(("GAP:", "STALE:")):
-                if st.health_reason.startswith(("STALE:", "book_ticker:STALE:", "book_ticker:GAP:")):
+                if st.health_reason.startswith(("STALE:", "book_ticker:STALE:")):
                     st.health_valid = True
                     st.health_reason = "OK"
             if st.stream_health.get(Stream.DIFF_DEPTH, True) is False:
