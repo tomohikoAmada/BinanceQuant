@@ -215,6 +215,7 @@ class PersistentUtcRiskStateStore:
         trader_id: str,
         starting_equity_usdt: Decimal,
         utc_day: str | None = None,
+        synchronous_mode: str = "FULL",
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -223,15 +224,25 @@ class PersistentUtcRiskStateStore:
         self.environment = str(environment)
         self.account_id = str(account_id)
         self.trader_id = str(trader_id)
+        self._synchronous_mode = str(synchronous_mode).upper()
+        self._schedule_quote_count: int = 0
+        self._last_mark_unrealized_pnl: Decimal | None = None
         self._init_schema(starting_equity_usdt=_d(starting_equity_usdt), utc_day=utc_day or _utc_day_str())
 
     def close(self) -> None:
+        try:
+            self.flush_schedule_quote_count()
+        except Exception:
+            pass
         self._conn.close()
 
     def _init_schema(self, *, starting_equity_usdt: Decimal, utc_day: str) -> None:
         c = self._conn
         c.execute("PRAGMA journal_mode=WAL")
-        c.execute("PRAGMA synchronous=FULL")
+        if self._synchronous_mode in {"OFF", "NORMAL", "FULL", "EXTRA"}:
+            c.execute(f"PRAGMA synchronous={self._synchronous_mode}")
+        else:
+            c.execute("PRAGMA synchronous=FULL")
         c.execute(
             """
             CREATE TABLE IF NOT EXISTS risk_meta (
@@ -249,7 +260,9 @@ class PersistentUtcRiskStateStore:
                 kill_switch_active INTEGER NOT NULL DEFAULT 0,
                 kill_switch_reason TEXT,
                 last_reconciled_utc_day TEXT,
-                last_reconcile_ts_ns INTEGER
+                last_reconcile_ts_ns INTEGER,
+                schedule_quote_count INTEGER NOT NULL DEFAULT 0,
+                risk_rejections_baseline INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -321,10 +334,15 @@ class PersistentUtcRiskStateStore:
             )
             """
         )
-        try:
-            c.execute("ALTER TABLE risk_meta ADD COLUMN rollover_unrealized_baseline_usdt TEXT NOT NULL DEFAULT '0'")
-        except sqlite3.OperationalError:
-            pass
+        for col_sql in (
+            "ALTER TABLE risk_meta ADD COLUMN rollover_unrealized_baseline_usdt TEXT NOT NULL DEFAULT '0'",
+            "ALTER TABLE risk_meta ADD COLUMN schedule_quote_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE risk_meta ADD COLUMN risk_rejections_baseline INTEGER NOT NULL DEFAULT 0",
+        ):
+            try:
+                c.execute(col_sql)
+            except sqlite3.OperationalError:
+                pass
         row = c.execute("SELECT * FROM risk_meta WHERE id = 1").fetchone()
         if row is None:
             c.execute(
@@ -348,11 +366,15 @@ class PersistentUtcRiskStateStore:
                     f"db={(row['environment'], row['account_id'], row['trader_id'])} != "
                     f"expected={(self.environment, self.account_id, self.trader_id)}"
                 )
+            self._schedule_quote_count = int(row["schedule_quote_count"])
+            self._last_mark_unrealized_pnl = _d(row["mark_unrealized_pnl_usdt"])
 
     def get_meta(self) -> dict[str, Any]:
         row = self._conn.execute("SELECT * FROM risk_meta WHERE id = 1").fetchone()
         assert row is not None
-        return dict(row)
+        out = dict(row)
+        out["schedule_quote_count"] = self._schedule_quote_count
+        return out
 
     def marked_equity_usdt(self) -> Decimal:
         m = self.get_meta()
@@ -380,10 +402,14 @@ class PersistentUtcRiskStateStore:
         )
 
     def update_mark_unrealized_pnl(self, mark_unrealized_usdt: Decimal) -> None:
+        val = _d(mark_unrealized_usdt)
+        if self._last_mark_unrealized_pnl is not None and val == self._last_mark_unrealized_pnl:
+            return
         self._conn.execute(
             "UPDATE risk_meta SET mark_unrealized_pnl_usdt = ? WHERE id = 1",
-            (str(_d(mark_unrealized_usdt)),),
+            (str(val),),
         )
+        self._last_mark_unrealized_pnl = val
 
     def record_realized_loss_or_pnl(self, pnl_delta_usdt: Decimal, *, usdt_fee: Decimal = Decimal(0)) -> None:
         m = self.get_meta()
@@ -425,8 +451,32 @@ class PersistentUtcRiskStateStore:
             (new_utc_day, str(eq), str(cur_unrealized), 1 if mark_reconciled else 0, new_utc_day),
         )
 
+    def get_schedule_quote_count(self) -> int:
+        return int(self._schedule_quote_count)
+
+    def flush_schedule_quote_count(self) -> None:
+        self._conn.execute(
+            "UPDATE risk_meta SET schedule_quote_count = ? WHERE id = 1",
+            (int(self._schedule_quote_count),),
+        )
+
+    def increment_schedule_quote_count(self, delta: int = 1, *, persist: bool = False) -> int:
+        self._schedule_quote_count += int(delta)
+        if persist:
+            self.flush_schedule_quote_count()
+        return self._schedule_quote_count
+
+    def interval_risk_rejections_count(self) -> int:
+        row = self._conn.execute("SELECT COUNT(*) FROM risk_audit_log WHERE allowed = 0").fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def total_risk_rejections_count(self) -> int:
+        baseline = int(self.get_meta().get("risk_rejections_baseline", 0))
+        return baseline + self.interval_risk_rejections_count()
+
     def snapshot_state(self) -> dict[str, Any]:
         """Export deterministic serialized ledger checkpoint (for hourly boundary continuity & replay)."""
+        self.flush_schedule_quote_count()
         m = self.get_meta()
         pos_rows = [dict(r) for r in self._conn.execute("SELECT * FROM positions ORDER BY market, symbol").fetchall()]
         order_rows = [dict(r) for r in self._conn.execute("SELECT * FROM open_orders ORDER BY client_order_id").fetchall()]
@@ -437,11 +487,15 @@ class PersistentUtcRiskStateStore:
             "open_orders": order_rows,
             "asset_fees": fee_rows,
             "marked_equity_usdt": str(self.marked_equity_usdt()),
+            "risk_rejections_count": self.total_risk_rejections_count(),
         }
 
     def restore_snapshot(self, snap: dict[str, Any]) -> None:
         """Restore persistent SQLite ledger from a verified hour-start checkpoint."""
         m = snap["meta"]
+        restored_rejections_baseline = int(
+            snap.get("risk_rejections_count", m.get("risk_rejections_baseline", 0))
+        )
         c = self._conn
         c.execute("BEGIN IMMEDIATE")
         try:
@@ -458,7 +512,9 @@ class PersistentUtcRiskStateStore:
                     kill_switch_active = ?,
                     kill_switch_reason = ?,
                     last_reconciled_utc_day = ?,
-                    last_reconcile_ts_ns = ?
+                    last_reconcile_ts_ns = ?,
+                    schedule_quote_count = ?,
+                    risk_rejections_baseline = ?
                 WHERE id = 1
                 """,
                 (
@@ -473,8 +529,11 @@ class PersistentUtcRiskStateStore:
                     m.get("kill_switch_reason"),
                     m.get("last_reconciled_utc_day"),
                     m.get("last_reconcile_ts_ns"),
+                    int(m.get("schedule_quote_count", 0)),
+                    restored_rejections_baseline,
                 ),
             )
+            c.execute("DELETE FROM risk_audit_log")
             c.execute("DELETE FROM positions")
             for p in snap.get("positions", []):
                 c.execute(
@@ -511,6 +570,8 @@ class PersistentUtcRiskStateStore:
                     (af["asset"], str(af["total_fee"])),
                 )
             c.execute("COMMIT")
+            self._schedule_quote_count = int(m.get("schedule_quote_count", 0))
+            self._last_mark_unrealized_pnl = _d(m.get("mark_unrealized_pnl_usdt", "0"))
         except Exception:
             c.execute("ROLLBACK")
             raise
@@ -632,8 +693,12 @@ class PersistentUtcRiskStateStore:
 
             m = dict(c.execute("SELECT realized_pnl_usdt, usdt_fees_paid FROM risk_meta WHERE id = 1").fetchone())
             c.execute(
-                "UPDATE risk_meta SET realized_pnl_usdt = ?, usdt_fees_paid = ? WHERE id = 1",
-                (str(_d(m["realized_pnl_usdt"]) + realized_pnl), str(_d(m["usdt_fees_paid"]) + usdt_fee_add)),
+                "UPDATE risk_meta SET realized_pnl_usdt = ?, usdt_fees_paid = ?, schedule_quote_count = ? WHERE id = 1",
+                (
+                    str(_d(m["realized_pnl_usdt"]) + realized_pnl),
+                    str(_d(m["usdt_fees_paid"]) + usdt_fee_add),
+                    int(self._schedule_quote_count),
+                ),
             )
             c.execute("COMMIT")
             return True
@@ -696,6 +761,7 @@ class PersistentUtcRiskStateStore:
         return [dict(r) for r in rows]
 
     def append_audit(self, *, ts_ns: int, command_kind: str, symbol: str, side: str, qty: Decimal, allowed: bool, reason: str) -> None:
+        self.flush_schedule_quote_count()
         self._conn.execute(
             "INSERT INTO risk_audit_log (ts_ns, command_kind, symbol, side, qty, allowed, reason) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (ts_ns, command_kind, symbol, side, str(qty), 1 if allowed else 0, reason),
