@@ -93,7 +93,7 @@ interface BrowserQuoteRow {
   market: string;
   symbol: string;
   ts_ns: bigint;
-  exch_ts_ns: bigint;
+  exch_ts_ns: bigint | null;
   bid: number;
   ask: number;
   mid: number;
@@ -123,7 +123,7 @@ const browserStore = {
   files: [] as ExportedFileSummary[],
   quotesByKey: new Map<string, BrowserQuoteRow>(),
   tradesByKey: new Map<string, BrowserTradeRow>(),
-  l2ByKey: new Map<string, L2FrameRecord & { market: string; symbol: string; ts_big: bigint; exch_big: bigint }>(),
+  l2ByKey: new Map<string, L2FrameRecord & { market: string; symbol: string; ts_big: bigint; exch_big: bigint | null }>(),
   liqsByKey: new Map<string, BrowserLiqRow>(),
 };
 
@@ -195,7 +195,7 @@ export async function importLocalBrowserFiles(
   const nextTrades = append ? new Map(browserStore.tradesByKey) : new Map<string, BrowserTradeRow>();
   const nextL2 = append
     ? new Map(browserStore.l2ByKey)
-    : new Map<string, L2FrameRecord & { market: string; symbol: string; ts_big: bigint; exch_big: bigint }>();
+    : new Map<string, L2FrameRecord & { market: string; symbol: string; ts_big: bigint; exch_big: bigint | null }>();
   const nextLiqs = append ? new Map(browserStore.liqsByKey) : new Map<string, BrowserLiqRow>();
   const nextFiles = append ? [...browserStore.files] : ([] as ExportedFileSummary[]);
 
@@ -260,7 +260,19 @@ export async function importLocalBrowserFiles(
           rowsRejected += 1;
           continue;
         }
-        const exchTs = parseBigIntSafe(obj.event_time_utc_ns ?? obj.ts_event_ns ?? obj.transaction_time_utc_ns) ?? ts;
+        const exchRaw =
+          parseBigIntSafe(
+            obj.event_time_utc_ns ??
+              obj.ts_event_ns ??
+              obj.transaction_time_utc_ns ??
+              obj.exchange_event_time_ns ??
+              obj.exchange_transaction_time_ns,
+          ) ??
+          (() => {
+            const ms = parseBigIntSafe(obj.exchange_transaction_time_ms ?? obj.exchange_event_time_ms);
+            return ms !== null && ms > 0n ? ms * 1_000_000n : null;
+          })();
+        const exchTs = exchRaw !== null && exchRaw > 0n ? exchRaw : null;
         const bestBid = bids[0][0];
         const bestAsk = asks[0][0];
         const mid = parseNumSafe(obj.mid_price ?? obj.mid) ?? 0.5 * (bestBid + bestAsk);
@@ -279,7 +291,7 @@ export async function importLocalBrowserFiles(
             ts_big: ts,
             exch_big: exchTs,
             ts_ns: ts.toString(),
-            exch_ts_ns: exchTs.toString(),
+            exch_ts_ns: exchTs !== null ? exchTs.toString() : null,
             update_id: uid,
             best_bid: bestBid,
             best_ask: bestAsk,
@@ -388,9 +400,18 @@ export async function importLocalBrowserFiles(
           rowsRejected += 1;
           continue;
         }
-        const exchTs =
-          parseBigIntSafe(obj.event_time_utc_ns ?? obj.exchange_event_time_ns ?? obj.ts_event_ns) ??
-          (parseBigIntSafe(obj.exchange_event_time_ms) !== null ? parseBigIntSafe(obj.exchange_event_time_ms)! * 1_000_000n : ts);
+        const exchRaw =
+          parseBigIntSafe(
+            obj.event_time_utc_ns ??
+              obj.exchange_transaction_time_ns ??
+              obj.exchange_event_time_ns ??
+              obj.ts_event_ns,
+          ) ??
+          (() => {
+            const ms = parseBigIntSafe(obj.exchange_transaction_time_ms ?? obj.exchange_event_time_ms);
+            return ms !== null && ms > 0n ? ms * 1_000_000n : null;
+          })();
+        const exchTs = exchRaw !== null && exchRaw > 0n ? exchRaw : null;
         const mid = parseNumSafe(obj.mid_price ?? obj.mid) ?? 0.5 * (bid + ask);
         const qKey = `${mkt}|${sym}|${ts.toString()}|${bid}|${ask}`;
         rowsAccepted += 1;
@@ -863,20 +884,21 @@ export async function queryChartWindow(params: {
   const sBig = parseBigIntSafe(params.startNs);
   const eBig = parseBigIntSafe(params.endNs);
   const cutBig = parseBigIntSafe(params.visibleCutoffNs);
-  const getTs = (q: BrowserQuoteRow) => (params.clockMode === "exchange_diagnostic" ? q.exch_ts_ns : q.ts_ns);
+  const getTs = (q: BrowserQuoteRow): bigint | null => (params.clockMode === "exchange_diagnostic" ? q.exch_ts_ns : q.ts_ns);
 
   const filtered = Array.from(browserStore.quotesByKey.values())
     .filter((q) => {
       if (q.market !== mkt || q.symbol !== sym) return false;
       const ts = getTs(q);
+      if (ts === null) return false;
       if (sBig !== null && ts < sBig) return false;
       if (eBig !== null && ts >= eBig) return false;
       if (cutBig !== null && ts > cutBig) return false;
       return true;
     })
     .sort((a, b) => {
-      const ta = getTs(a);
-      const tb = getTs(b);
+      const ta = getTs(a)!;
+      const tb = getTs(b)!;
       return ta < tb ? -1 : ta > tb ? 1 : 0;
     });
 
@@ -899,15 +921,15 @@ export async function queryChartWindow(params: {
       gap_segments: [],
     };
   }
-  const lo = getTs(filtered[0]);
-  const hi = getTs(filtered[filtered.length - 1]);
+  const lo = getTs(filtered[0])!;
+  const hi = getTs(filtered[filtered.length - 1])!;
   const maxB = Math.max(32, Math.min(2400, params.maxBuckets ?? 480));
   const span = hi > lo ? hi - lo : 1n;
   const bktNs = span / BigInt(maxB) > 0n ? span / BigInt(maxB) : 1n;
 
   const buckets = new Map<bigint, BrowserQuoteRow[]>();
   for (const row of filtered) {
-    const k = (getTs(row) - lo) / bktNs;
+    const k = (getTs(row)! - lo) / bktNs;
     const arr = buckets.get(k);
     if (arr) arr.push(row);
     else buckets.set(k, [row]);
@@ -934,6 +956,7 @@ export async function queryChartWindow(params: {
     }
     const tsFirst = getTs(first);
     const tsLast = getTs(last);
+    if (tsFirst === null || tsLast === null) continue;
     const pt: ReplayBarPoint = {
       ts_ns: tsFirst.toString(),
       last_ts_ns: tsLast.toString(),
@@ -1334,21 +1357,24 @@ export async function queryL2Frames(params: {
   const sBig = parseBigIntSafe(params.startNs);
   const eBig = parseBigIntSafe(params.endNs);
   const cutBig = parseBigIntSafe(params.visibleCutoffNs);
-  const getTs = (f: L2FrameRecord & { ts_big: bigint; exch_big: bigint }) =>
+  const getTs = (f: L2FrameRecord & { ts_big: bigint; exch_big: bigint | null }): bigint | null =>
     params.clockMode === "exchange_diagnostic" ? f.exch_big : f.ts_big;
 
-  const filtered = Array.from(browserStore.l2ByKey.values())
+  const allForSym = Array.from(browserStore.l2ByKey.values()).filter((f) => f.market === mkt && f.symbol === sym);
+  const missingExchCount = allForSym.filter((f) => f.exch_big === null).length;
+
+  const filtered = allForSym
     .filter((f) => {
-      if (f.market !== mkt || f.symbol !== sym) return false;
       const ts = getTs(f);
+      if (ts === null) return false;
       if (sBig !== null && ts < sBig) return false;
       if (eBig !== null && ts >= eBig) return false;
       if (cutBig !== null && ts > cutBig) return false;
       return true;
     })
     .sort((a, b) => {
-      const ta = getTs(a);
-      const tb = getTs(b);
+      const ta = getTs(a)!;
+      const tb = getTs(b)!;
       return ta < tb ? -1 : ta > tb ? 1 : 0;
     });
 
@@ -1361,13 +1387,17 @@ export async function queryL2Frames(params: {
     clock_mode: params.clockMode,
     market: mkt,
     symbol: sym,
-    t0_ns: filtered.length ? getTs(filtered[0]).toString() : "0",
-    t1_ns: filtered.length ? getTs(filtered[filtered.length - 1]).toString() : "0",
+    t0_ns: filtered.length ? getTs(filtered[0])!.toString() : "0",
+    t1_ns: filtered.length ? getTs(filtered[filtered.length - 1])!.toString() : "0",
     visible_cutoff_ns: params.visibleCutoffNs ?? null,
     total_frames_in_window: filtered.length,
+    missing_exchange_ts_count: missingExchCount,
     returned_frames: sliced.length,
     query_ms: performance.now() - t0,
-    warning: null,
+    warning:
+      params.clockMode === "exchange_diagnostic" && missingExchCount > 0
+        ? `交易所诊断时钟：共有 ${missingExchCount} 帧盘口缺少原始交易所时间戳（已留空且不以接收时间替代）。`
+        : null,
     frames: sliced,
   };
 }
@@ -1396,20 +1426,23 @@ export async function queryL2AsOf(params: {
   const sym = params.symbol.trim().toUpperCase();
   const curBig = parseBigIntSafe(params.cursorTsNs) ?? 0n;
   const maxAgeBig = parseBigIntSafe(params.maxAgeNs) ?? 30_000_000_000n;
-  const getTs = (f: L2FrameRecord & { ts_big: bigint; exch_big: bigint }) =>
+  const getTs = (f: L2FrameRecord & { ts_big: bigint; exch_big: bigint | null }): bigint | null =>
     params.clockMode === "exchange_diagnostic" ? f.exch_big : f.ts_big;
 
-  const all = Array.from(browserStore.l2ByKey.values())
-    .filter((f) => f.market === mkt && f.symbol === sym)
+  const allSym = Array.from(browserStore.l2ByKey.values()).filter((f) => f.market === mkt && f.symbol === sym);
+  const missingExchCount = allSym.filter((f) => f.exch_big === null).length;
+  const all = allSym
+    .filter((f) => getTs(f) !== null)
     .sort((a, b) => {
-      const ta = getTs(a);
-      const tb = getTs(b);
+      const ta = getTs(a)!;
+      const tb = getTs(b)!;
       return ta < tb ? -1 : ta > tb ? 1 : 0;
     });
 
   if (!all.length) {
+    const isMissingExch = params.clockMode === "exchange_diagnostic" && allSym.length > 0;
     return {
-      status: "NO_ORDERBOOK",
+      status: isMissingExch ? "MISSING_EXCHANGE_TIME" : "NO_ORDERBOOK",
       clock_mode: params.clockMode,
       market: mkt,
       symbol: sym,
@@ -1420,16 +1453,19 @@ export async function queryL2AsOf(params: {
       frame: null,
       available_window_min_ns: null,
       available_window_max_ns: null,
-      total_frames_for_symbol: 0,
-      message: "当前标的尚未导入盘口帧。",
+      total_frames_for_symbol: allSym.length,
+      missing_exchange_ts_count: missingExchCount,
+      message: isMissingExch
+        ? `当前标的共 ${allSym.length} 帧盘口全部缺少原始交易所时间戳（已留空，请切换“策略可见时间”查看）。`
+        : "当前标的尚未导入盘口帧。",
     };
   }
 
-  const minNs = getTs(all[0]).toString();
-  const maxNs = getTs(all[all.length - 1]).toString();
-  let chosen: (L2FrameRecord & { ts_big: bigint; exch_big: bigint }) | null = null;
+  const minNs = getTs(all[0])!.toString();
+  const maxNs = getTs(all[all.length - 1])!.toString();
+  let chosen: (L2FrameRecord & { ts_big: bigint; exch_big: bigint | null }) | null = null;
   for (const f of all) {
-    if (getTs(f) <= curBig) chosen = f;
+    if (getTs(f)! <= curBig) chosen = f;
     else break;
   }
 
@@ -1447,11 +1483,12 @@ export async function queryL2AsOf(params: {
       available_window_min_ns: minNs,
       available_window_max_ns: maxNs,
       total_frames_for_symbol: all.length,
+      missing_exchange_ts_count: missingExchCount,
       message: "当前游标早于首帧盘口到达时刻，盘口为空。",
     };
   }
 
-  const age = curBig - getTs(chosen);
+  const age = curBig - getTs(chosen)!;
   const stale = age > maxAgeBig || chosen.health === 0;
   const status = chosen.health === 0 ? "GAP_CLEARED" : age > maxAgeBig ? "STALE_OUT_OF_WINDOW" : "OK";
   const message =
@@ -1613,6 +1650,35 @@ export async function mcpCallTool(params: {
     env,
     toolName: params.toolName,
     arguments: params.arguments,
+  });
+}
+
+export async function startArchiveIndexTask(params: {
+  dataRoot: string;
+  revisionId: string | null;
+  market: string;
+  symbol: string;
+  streams: string[];
+  startUtcNs?: string | null;
+  endUtcNs?: string | null;
+  pythonBin: string;
+  exportScript: string;
+  appendExisting?: boolean;
+}): Promise<BackgroundTaskSnapshot> {
+  if (!isTauriRuntime()) {
+    throw new Error("归档流式建索引需在桌面端 Tauri 运行。");
+  }
+  return tauriInvoke<BackgroundTaskSnapshot>("start_archive_index_task", {
+    dataRoot: params.dataRoot,
+    revisionId: params.revisionId,
+    market: params.market,
+    symbol: params.symbol,
+    streams: params.streams,
+    startUtcNs: params.startUtcNs ?? null,
+    endUtcNs: params.endUtcNs ?? null,
+    pythonBin: params.pythonBin,
+    exportScript: params.exportScript,
+    appendExisting: params.appendExisting ?? true,
   });
 }
 

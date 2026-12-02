@@ -6,7 +6,9 @@ pub mod task_manager;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use tauri::{Manager, State};
 
@@ -804,6 +806,182 @@ fn start_import_task(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn start_archive_index_task(
+    tasks: State<'_, TaskManager>,
+    data_root: String,
+    revision_id: Option<String>,
+    market: String,
+    symbol: String,
+    streams: Vec<String>,
+    start_utc_ns: Option<String>,
+    end_utc_ns: Option<String>,
+    python_bin: String,
+    export_script: String,
+    append_existing: Option<bool>,
+) -> BackgroundTaskSnapshot {
+    let norm_mkt = sqlite_index::normalize_market(&market);
+    let norm_sym = symbol.trim().to_ascii_uppercase();
+    let scope = format!("{norm_mkt} {norm_sym} · 校验归档并建立索引");
+    let (snap, token) = tasks.create_task(
+        "local_rust",
+        "归档解码与行情建索引",
+        &scope,
+        "batches",
+        None,
+        "cooperative",
+    );
+    let tm = tasks.inner().clone();
+    let tid = snap.id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        tm.update_progress(&tid, "阶段 1/2：正在流式校验并解码已下载归档块…", 0, None);
+        if token.is_cancelled() {
+            tm.finish_canceled(&tid, "已取消归档建索引（保留已下载归档与原索引）");
+            return;
+        }
+        let batch_dir = std::env::temp_dir().join(format!(
+            "bq_archive_idx_{}_{}",
+            std::process::id(),
+            tid.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+        ));
+        let _ = fs::create_dir_all(&batch_dir);
+
+        let mut cmd = Command::new(&python_bin);
+        cmd.arg(&export_script)
+            .arg("--data-root")
+            .arg(&data_root)
+            .arg("--out-dir")
+            .arg(&batch_dir)
+            .arg("--market")
+            .arg(&market)
+            .arg("--symbol")
+            .arg(&norm_sym)
+            .arg("--batch-rows")
+            .arg("50000");
+        if let Some(rev) = revision_id.as_deref().filter(|v| !v.trim().is_empty()) {
+            cmd.arg("--revision-id").arg(rev.trim());
+        }
+        if !streams.is_empty() {
+            cmd.arg("--streams").arg(streams.join(","));
+        }
+        if let Some(s) = start_utc_ns.as_deref().filter(|v| !v.trim().is_empty()) {
+            cmd.arg("--start-utc-ns").arg(s.trim());
+        }
+        if let Some(e) = end_utc_ns.as_deref().filter(|v| !v.trim().is_empty()) {
+            cmd.arg("--end-utc-ns").arg(e.trim());
+        }
+        let output = match cmd.output() {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&batch_dir);
+                tm.finish_failed(&tid, format!("启动归档解码脚本失败: {e}"));
+                return;
+            }
+        };
+        if !output.status.success() {
+            let err_txt = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let _ = fs::remove_dir_all(&batch_dir);
+            tm.finish_failed(&tid, format!("归档解码失败: {err_txt}"));
+            return;
+        }
+        if token.is_cancelled() {
+            let _ = fs::remove_dir_all(&batch_dir);
+            tm.finish_canceled(&tid, "已取消归档建索引（保留已下载归档与原索引）");
+            return;
+        }
+
+        let stdout_str = String::from_utf8_lossy(&output.stdout);
+        let parsed: serde_json::Value = match serde_json::from_str(stdout_str.trim()) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&batch_dir);
+                tm.finish_failed(&tid, format!("解析解码结果失败: {e}"));
+                return;
+            }
+        };
+        let batch_files: Vec<PathBuf> = parsed
+            .get("batch_files")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(PathBuf::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if batch_files.is_empty() {
+            let _ = fs::remove_dir_all(&batch_dir);
+            tm.finish_failed(&tid, "所选时窗内无已下载并校验通过的归档事件可建立索引。".to_string());
+            return;
+        }
+
+        tm.update_progress(
+            &tid,
+            &format!("阶段 2/2：正在分批写入行情 SQLite 索引（共 {} 批）…", batch_files.len()),
+            0,
+            Some(batch_files.len() as u64),
+        );
+        let idx_path = resolve_partitioned_index_path(
+            &default_app_cache_dir(),
+            Path::new(&data_root),
+            revision_id.as_deref(),
+        );
+        let mut cb = |done: usize, total: usize, cur_file: &str| {
+            let name = Path::new(cur_file)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| cur_file.to_string());
+            tm.update_progress(
+                &tid,
+                &format!("写入索引批次：{name}"),
+                done as u64,
+                Some(total as u64),
+            );
+        };
+        let import_res = sqlite_index::import_real_files_cancellable(
+            &idx_path,
+            &batch_files,
+            Some(&norm_mkt),
+            Some(&norm_sym),
+            append_existing.unwrap_or(true),
+            Some(&token),
+            Some(&mut cb),
+        );
+        let _ = fs::remove_dir_all(&batch_dir);
+
+        match import_res {
+            Ok(summary) => {
+                if summary.status.starts_with("REJECTED") {
+                    tm.finish_failed(&tid, format!("索引构建被拒绝并保留旧索引：{}", summary.status));
+                } else {
+                    tm.finish_ok(
+                        &tid,
+                        "可打开行情（索引构建完成）",
+                        serde_json::json!({
+                            "summary": summary,
+                            "market": norm_mkt,
+                            "symbol": norm_sym,
+                            "revision_id": revision_id,
+                            "start_utc_ns": start_utc_ns,
+                            "end_utc_ns": end_utc_ns,
+                            "chunks_decoded": parsed.get("chunks_decoded"),
+                            "total_rows": parsed.get("total_rows"),
+                        }),
+                    );
+                }
+            }
+            Err(e) if e == "CANCELED" => {
+                tm.finish_canceled(&tid, "已取消归档建索引（保留已下载归档与原索引）");
+            }
+            Err(e) => {
+                tm.finish_failed(&tid, e);
+            }
+        }
+    });
+    snap
+}
+
+#[tauri::command]
 fn start_scan_task(
     tasks: State<'_, TaskManager>,
     path: String,
@@ -928,6 +1106,7 @@ pub fn run() {
             list_benchmark_suites,
             run_isolated_benchmark,
             start_import_task,
+            start_archive_index_task,
             start_scan_task,
             get_background_tasks,
             cancel_background_task,
@@ -1695,6 +1874,89 @@ mod tests {
         );
         assert!(err_res.is_err());
         assert!(err_res.unwrap_err().contains("isError=true"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_doc21_market_key_unification_nullable_l2_exchange_ts_and_long_window_paging() {
+        let root = tmp_dir("wb_doc21_market_l2");
+        let db = root.join("market.sqlite3");
+
+        // 1. Unified market key: USD_M_PERPETUAL / usdm / USD_M MUST all resolve to canonical USD_M!
+        assert_eq!(sqlite_index::normalize_market("USD_M_PERPETUAL"), "USD_M");
+        assert_eq!(sqlite_index::normalize_market("usdm"), "USD_M");
+        assert_eq!(sqlite_index::normalize_market("um_perpetual"), "USD_M");
+        assert_eq!(sqlite_index::normalize_market("USD_M"), "USD_M");
+
+        let t0: i64 = 1_794_752_640_000_000_000;
+        let research_file = root.join("research_frozen.jsonl");
+        fs::write(
+            &research_file,
+            format!(
+                "{{\"event_type\":\"BookTickerEvent\",\"market\":\"USD_M_PERPETUAL\",\"symbol\":\"BTCUSDT\",\"best_bid_price\":\"65349.0\",\"best_ask_price\":\"65349.1\",\"receive_time_utc_ns\":{}}}\n\
+                 {{\"event_type\":\"AggTradeEvent\",\"market\":\"USD_M_PERPETUAL\",\"symbol\":\"BTCUSDT\",\"aggregate_trade_id\":101,\"price\":\"65349.1\",\"quantity\":\"0.5\",\"buyer_is_maker\":false,\"trade_time_ms\":{},\"receive_time_utc_ns\":{}}}\n",
+                t0 + 100_000_000,
+                t0 / 1_000_000 + 200,
+                t0 + 250_000_000
+            ),
+        )
+        .unwrap();
+        let imp = sqlite_index::import_real_files_atomic(&db, &[research_file], None, None, false).unwrap();
+        assert_eq!(imp.quotes_inserted, 1);
+        assert_eq!(imp.trades_inserted, 1);
+        assert_eq!(imp.markets, vec!["USD_M".to_string()]);
+        // Querying with "usdm", "USD_M", and "USD_M_PERPETUAL" MUST ALL return the exact same 1 trade & 1 quote!
+        for alias in ["usdm", "USD_M", "USD_M_PERPETUAL"] {
+            let kl = sqlite_index::query_trade_klines(
+                &db, alias, "BTCUSDT", 60_000_000_000, None, None, ClockMode::StrategyVisible, None,
+            ).unwrap();
+            assert_eq!(kl.total_trades_in_window, 1, "alias={alias}");
+            let qw = sqlite_index::query_chart_window(
+                &db, alias, "BTCUSDT", None, None, 100, ClockMode::StrategyVisible, None,
+            ).unwrap();
+            assert_eq!(qw.total_rows_in_window, 1, "alias={alias}");
+        }
+
+        // 2. L2 frames WITHOUT exchange timestamp (5,025 frames > 5,000 cap!):
+        //    - exch_ts_ns MUST stay None (never fabricated as ts_ns)
+        //    - ExchangeDiagnostic MUST return 0 frames with missing_exchange_ts_count == 5025
+        //    - StrategyVisible paginated query at offset 5000 MUST reach exact tail frame 5025!
+        let l2_file = root.join("l2_5025_no_exch.jsonl");
+        let mut buf = String::with_capacity(5025 * 180);
+        for i in 0..5025_i64 {
+            let ts = t0 + i * 1_000_000_000;
+            buf.push_str(&format!(
+                "{{\"market\":\"um_perpetual\",\"symbol\":\"BTCUSDT\",\"receive_time_utc_ns\":{},\"update_id\":{},\"bids\":[[\"64000.0\",\"1.0\"]],\"asks\":[[\"64000.1\",\"1.0\"]],\"state\":\"SYNCHRONIZED\"}}\n",
+                ts,
+                10_000 + i
+            ));
+        }
+        fs::write(&l2_file, buf).unwrap();
+        let imp_l2 = sqlite_index::import_real_files_atomic(&db, &[l2_file], None, None, true).unwrap();
+        assert_eq!(imp_l2.l2_frames_inserted, 5025);
+
+        let exch_l2 = sqlite_index::query_l2_frames_paginated(
+            &db, "usdm", "BTCUSDT", None, None, ClockMode::ExchangeDiagnostic, None, 100, 0,
+        ).unwrap();
+        assert_eq!(exch_l2.total_frames_in_window, 0);
+        assert_eq!(exch_l2.missing_exchange_ts_count, 5025);
+        assert!(exch_l2.frames.is_empty());
+
+        let exch_asof = sqlite_index::query_l2_as_of(
+            &db, "usdm", "BTCUSDT", ClockMode::ExchangeDiagnostic, t0 + 5_000_000_000, 30_000_000_000,
+        ).unwrap();
+        assert_eq!(exch_asof.status, "MISSING_EXCHANGE_TIME");
+        assert_eq!(exch_asof.missing_exchange_ts_count, 5025);
+
+        // Tail page beyond 5,000!
+        let tail_page = sqlite_index::query_l2_frames_paginated(
+            &db, "usdm", "BTCUSDT", None, None, ClockMode::StrategyVisible, None, 1000, 5000,
+        ).unwrap();
+        assert_eq!(tail_page.total_frames_in_window, 5025);
+        assert_eq!(tail_page.returned_frames, 25);
+        assert!(tail_page.frames[0].exch_ts_ns.is_none());
+        assert_eq!(tail_page.frames.last().unwrap().update_id, "15024");
 
         let _ = fs::remove_dir_all(&root);
     }

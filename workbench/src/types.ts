@@ -333,7 +333,7 @@ export interface LiquidationsResponse {
 
 export interface L2FrameRecord {
   ts_ns: string;
-  exch_ts_ns: string;
+  exch_ts_ns: string | null;
   update_id: string;
   best_bid: number;
   best_ask: number;
@@ -357,6 +357,7 @@ export interface L2FramesResponse {
   t1_ns: string;
   visible_cutoff_ns: string | null;
   total_frames_in_window: number;
+  missing_exchange_ts_count?: number;
   returned_frames: number;
   query_ms: number;
   warning: string | null;
@@ -376,6 +377,7 @@ export interface L2AsOfResponse {
   available_window_min_ns: string | null;
   available_window_max_ns: string | null;
   total_frames_for_symbol: number;
+  missing_exchange_ts_count?: number;
   message: string | null;
 }
 
@@ -433,6 +435,18 @@ export interface DownloadPlanPreview {
   plan_digest: string;
   summary_text: string;
   error: string | null;
+  error_detail?: string | null;
+  download_chunks?: number | null;
+  total_job_items?: number | null;
+  already_cached_chunks?: number | null;
+  estimated_download_bytes?: number | null;
+  estimated_raw_bytes?: number | null;
+  estimated_catalog_bytes?: number | null;
+  unknown_size_manifest_count?: number | null;
+  partial_coverage?: boolean;
+  pending_omitted_count?: number | null;
+  gap_count?: number | null;
+  warmup_note?: string | null;
 }
 
 export interface SuiteCatalogEntry {

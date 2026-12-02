@@ -1025,7 +1025,7 @@ pub fn inspect_research_workspace(root: &Path) -> Result<ResearchWorkspaceInspec
                         [],
                         |r| r.get::<_, String>(0),
                     )
-                    .map(|v| v == "2")
+                    .map(|v| v == "3")
                     .unwrap_or(false);
                 if !has_v2 {
                     Some("旧索引需从原档重建（检测到未追溯来源的旧版 workbench_index.sqlite3，已禁止自动复用）".to_string())

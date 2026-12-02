@@ -561,3 +561,181 @@ def test_independent_valuation_spot_usdm_mark_close_funding_rebate_and_missing_p
         (old_dir / "metrics.json").write_text(json.dumps({"pnl_usdt": "0"}), encoding="utf-8")
         got = srv.call_tool("get_run", {"run_id": "run-oldv1"})
         assert "待复算" in got.get("legacy_provenance_warning", "")
+
+
+def test_doc21_strict_missing_partition_index_and_diagnostic_clock_and_download_root(tmp_path: Path) -> None:
+    import hashlib
+    from bq_feed.events import AggTradeEvent
+
+    # 1. Unknown clock_policy MUST be rejected (not silently mapped to recorded_receive)
+    ws = tmp_path / "ws_doc21"
+    t0 = 1_794_752_640_000_000_000  # 2026-11-15 14:24:00.000 UTC
+    t1 = 1_794_752_700_000_000_000  # 2026-11-15 14:25:00.000 UTC
+    on_time = event_to_dict(
+        AggTradeEvent(
+            venue="BINANCE",
+            market=Market.USDM,
+            symbol="BTCUSDT",
+            aggregate_trade_id=1,
+            price=Decimal("65349.10"),
+            quantity=Decimal("0.01"),
+            first_trade_id=1,
+            last_trade_id=1,
+            buyer_is_maker=False,
+            trade_time_ms=t0 // 1_000_000 + 500,
+            receive_time_utc_ns=t0 + 600_000_000,
+        )
+    )
+    # Late-received trade: traded at 14:24:59.857 UTC (< t1), received at 14:25:00.013 UTC (>= t1)!
+    late_trade = event_to_dict(
+        AggTradeEvent(
+            venue="BINANCE",
+            market=Market.USDM,
+            symbol="BTCUSDT",
+            aggregate_trade_id=3525988370,
+            price=Decimal("65283.60"),
+            quantity=Decimal("0.005"),
+            first_trade_id=3525988370,
+            last_trade_id=3525988370,
+            buyer_is_maker=True,
+            trade_time_ms=t1 // 1_000_000 - 143,
+            receive_time_utc_ns=t1 + 13_121_694,
+        )
+    )
+    # Trade without exchange time: MUST be excluded in exchange_event_diagnostic (never fabricated!)
+    no_exch = event_to_dict(
+        BookTickerEvent(
+            venue="BINANCE",
+            market=Market.USDM,
+            symbol="BTCUSDT",
+            best_bid_price=Decimal("65300"),
+            best_bid_quantity=Decimal("1"),
+            best_ask_price=Decimal("65300.1"),
+            best_ask_quantity=Decimal("1"),
+            update_id=10,
+            receive_time_utc_ns=t0 + 1_000_000_000,
+        )
+    )
+
+    with BinanceResearchMCP(ws) as srv:
+        bad = srv.call_tool(
+            "freeze_dataset",
+            {
+                "events": [on_time, late_trade],
+                "market": "USD_M_PERPETUAL",
+                "symbols": ["BTCUSDT"],
+                "start_utc_ns": str(t0),
+                "end_utc_ns": str(t1),
+                "clock_policy": "exchange_event_utc_ns",
+            },
+        )
+        assert bad["status"] == "BLOCKED"
+        assert bad["code"] == "VALIDATION_ERROR"
+
+        # Receive clock: only on_time (1 event), late_trade excluded (>= t1)
+        ds_recv = srv.call_tool(
+            "freeze_dataset",
+            {
+                "events": [on_time, late_trade],
+                "market": "USD_M_PERPETUAL",
+                "symbols": ["BTCUSDT"],
+                "start_utc_ns": str(t0),
+                "end_utc_ns": str(t1),
+                "clock_policy": "recorder_receive_utc_ns",
+            },
+        )
+        assert ds_recv["status"] == "FROZEN"
+        assert ds_recv["event_count"] == 1
+
+        # Exchange diagnostic clock: BOTH on_time and late_trade included (2 events)!
+        ds_exch = srv.call_tool(
+            "freeze_dataset",
+            {
+                "events": [on_time, late_trade, no_exch],
+                "market": "USD_M_PERPETUAL",
+                "symbols": ["BTCUSDT"],
+                "start_utc_ns": str(t0),
+                "end_utc_ns": str(t1),
+                "clock_policy": "exchange_event_diagnostic",
+            },
+        )
+        assert ds_exch["status"] == "FROZEN"
+        assert ds_exch["event_count"] == 2
+        assert ds_exch["excluded_unknown_clock_count"] == 1
+
+        # 2. Download root (with recorder/ subdir) + missing in-window partition index blocks require_complete=True!
+        dl_root = tmp_path / "binance-mcp-data"
+        rec_root = dl_root / "recorder"
+        rev_dir = rec_root / "revisions" / "rev-doc21"
+        rev_dir.mkdir(parents=True, exist_ok=True)
+        # Partition p1 in window [t0, t1), p2 in window [t0, t1) missing chunks.jsonl, p3 out of window [t1+1e9, t1+2e9) missing chunks.jsonl
+        c1_body = b""
+        c1_sha = hashlib.sha256(c1_body).hexdigest()
+        p1_snap = rec_root / "snapshots" / "usdm" / "p1" / c1_sha[:16]
+        p1_snap.mkdir(parents=True, exist_ok=True)
+        (p1_snap / "chunks.jsonl").write_bytes(c1_body)
+
+        man_doc = {
+            "schema_version": "mcp-export.v1",
+            "revision_id": "rev-doc21",
+            "archive_targets": {},
+            "partitions": [
+                {
+                    "market": "usdm",
+                    "partition_id": "p1",
+                    "is_cold": True,
+                    "counts": {"ready": 0, "pending": 0},
+                    "receive_time_utc_range_ns": {"min": t0, "max": t0 + 10_000_000_000},
+                    "receive_time_range_complete": True,
+                    "files": {"chunks_jsonl": {"url_path": "export/snapshots/usdm/p1/r/chunks.jsonl", "sha256": c1_sha, "bytes": 0}},
+                },
+                {
+                    "market": "usdm",
+                    "partition_id": "p2_missing_in_window",
+                    "is_cold": True,
+                    "counts": {"ready": 1, "pending": 0},
+                    "receive_time_utc_range_ns": {"min": t0 + 10_000_000_001, "max": t1 - 1},
+                    "receive_time_range_complete": True,
+                    "files": {"chunks_jsonl": {"url_path": "export/snapshots/usdm/p2/r/chunks.jsonl", "sha256": "a" * 64, "bytes": 10}},
+                },
+                {
+                    "market": "usdm",
+                    "partition_id": "p3_missing_out_of_window",
+                    "is_cold": True,
+                    "counts": {"ready": 1, "pending": 0},
+                    "receive_time_utc_range_ns": {"min": t1 + 1_000_000_000, "max": t1 + 2_000_000_000},
+                    "receive_time_range_complete": True,
+                    "files": {"chunks_jsonl": {"url_path": "export/snapshots/usdm/p3/r/chunks.jsonl", "sha256": "b" * 64, "bytes": 10}},
+                },
+            ],
+        }
+        man_bytes = json.dumps(man_doc).encode("utf-8")
+        (rev_dir / "manifest.json").write_bytes(man_bytes)
+        (rec_root / "latest.json").write_text(
+            json.dumps(
+                {
+                    "revision_id": "rev-doc21",
+                    "manifest_rel_path": "revisions/rev-doc21/manifest.json",
+                    "manifest_sha256": hashlib.sha256(man_bytes).hexdigest(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Pass dl_root (parent of recorder/) directly -> must resolve recorder/ & block on p2_missing_in_window!
+        res_strict = srv.call_tool(
+            "freeze_dataset",
+            {
+                "source_id": str(dl_root),
+                "market": "USD_M_PERPETUAL",
+                "symbols": ["BTCUSDT"],
+                "start_utc_ns": str(t0),
+                "end_utc_ns": str(t1),
+                "require_complete": True,
+            },
+        )
+        assert res_strict["status"] == "BLOCKED"
+        assert res_strict["code"] == "INSUFFICIENT_COVERAGE"
+        missing_pids = [m["partition_id"] for m in res_strict["coverage"]["missing_partition_indexes"]]
+        assert "p2_missing_in_window" in missing_pids
+        assert "p3_missing_out_of_window" not in missing_pids
+

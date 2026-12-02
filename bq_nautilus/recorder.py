@@ -61,6 +61,14 @@ class RecorderArtifactError(RuntimeError):
     """Raised when a sealed Raw chunk or manifest fails verification."""
 
 
+class RecorderCoverageError(RecorderArtifactError):
+    """Raised when strict coverage cannot be proven (missing partition index, missing raw chunk, or pending in-window chunk)."""
+
+    def __init__(self, message: str, *, coverage: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.coverage: dict[str, Any] = coverage or {}
+
+
 @dataclass(frozen=True, slots=True)
 class VerifiedChunkRef:
     chunk_id: str
@@ -430,25 +438,127 @@ def resolve_event_ts_ns(
     return receive_time_utc_ns, "capture_receive_proxy"
 
 
+def _resolve_partition_artifact(
+    export_root: Path,
+    part: dict[str, Any],
+    artifact_key: str,
+    file_name: str,
+) -> tuple[Path | None, str, str]:
+    """Resolve a partition snapshot artifact across publisher layout and Go MCP local cache layout.
+    Returns (path, layout, expected_sha256).
+    """
+    ref = (part.get("files") or {}).get(artifact_key) or {}
+    expected_sha = str(ref.get("sha256") or "")
+    url_path = str(ref.get("url_path") or "")
+    if url_path:
+        publisher_cand = export_root / url_path.removeprefix("export/")
+        if publisher_cand.is_file():
+            return publisher_cand, "publisher_export", expected_sha
+    part_market = str(part.get("market", ""))
+    part_id = str(part.get("partition_id", ""))
+    if part_market and part_id and len(expected_sha) >= 16:
+        go_cand = export_root / "snapshots" / part_market / part_id / expected_sha[:16] / file_name
+        if go_cand.is_file():
+            return go_cand, "go_local_cache", expected_sha
+    return None, "missing", expected_sha
+
+
 def _resolve_chunks_index_for_partition(
     export_root: Path,
     part: dict[str, Any],
 ) -> tuple[Path | None, str]:
     """Resolve chunks.jsonl across publisher mcp-export layout and Go MCP local download cache layout."""
-    ref = (part.get("files") or {}).get("chunks_jsonl") or {}
-    url_path = str(ref.get("url_path") or "")
-    if url_path:
-        publisher_cand = export_root / url_path.removeprefix("export/")
-        if publisher_cand.is_file():
-            return publisher_cand, "publisher_export"
-    part_market = str(part.get("market", ""))
-    part_id = str(part.get("partition_id", ""))
-    sha = str(ref.get("sha256") or "")
-    if part_market and part_id and len(sha) >= 16:
-        go_cand = export_root / "snapshots" / part_market / part_id / sha[:16] / "chunks.jsonl"
-        if go_cand.is_file():
-            return go_cand, "go_local_cache"
-    return None, "missing"
+    path, layout, _ = _resolve_partition_artifact(export_root, part, "chunks_jsonl", "chunks.jsonl")
+    return path, layout
+
+
+def _extract_chunk_exchange_range_ns(row: dict[str, Any]) -> tuple[int | None, int | None]:
+    """Extract (min_ns, max_ns) from chunk exchange_time_ranges (handling ms vs ns units)."""
+    ex_ranges = row.get("exchange_time_ranges")
+    if not isinstance(ex_ranges, dict):
+        return None, None
+    lo: int | None = None
+    hi: int | None = None
+    for sub in ex_ranges.values():
+        if not isinstance(sub, dict):
+            continue
+        r_min = sub.get("min")
+        r_max = sub.get("max")
+        if isinstance(r_min, int) and r_min > 0:
+            v = r_min * 1_000_000 if r_min < 10**15 else r_min
+            lo = v if lo is None else min(lo, v)
+        if isinstance(r_max, int) and r_max > 0:
+            v = r_max * 1_000_000 if r_max < 10**15 else r_max
+            hi = v if hi is None else max(hi, v)
+    return lo, hi
+
+
+def _partition_time_envelope(
+    export_root: Path,
+    part: dict[str, Any],
+    *,
+    use_exchange_time: bool = False,
+) -> tuple[int | None, int | None, bool]:
+    """Return (min_ns, max_ns, complete_bounds) for a partition without fabricating unknown bounds."""
+    if use_exchange_time:
+        ex_rng = part.get("exchange_time_utc_range_ns")
+        ex_comp = bool(part.get("exchange_time_range_complete", False))
+        if isinstance(ex_rng, dict) and isinstance(ex_rng.get("min"), int) and isinstance(ex_rng.get("max"), int):
+            e_min = ex_rng["min"] * 1_000_000 if ex_rng["min"] < 10**15 else ex_rng["min"]
+            e_max = ex_rng["max"] * 1_000_000 if ex_rng["max"] < 10**15 else ex_rng["max"]
+            return e_min, e_max, ex_comp
+        return None, None, False
+
+    rng = part.get("receive_time_utc_range_ns")
+    if isinstance(rng, dict) and isinstance(rng.get("min"), int) and isinstance(rng.get("max"), int):
+        comp_flag = part.get("receive_time_range_complete")
+        if comp_flag is None:
+            comp_flag = bool(part.get("is_cold", False)) and int((part.get("counts") or {}).get("pending") or 0) == 0
+        return int(rng["min"]), int(rng["max"]), bool(comp_flag)
+
+    # Fallback: read verified local partition.json if present.
+    p_path, _, p_sha = _resolve_partition_artifact(export_root, part, "partition_json", "partition.json")
+    if p_path is not None and p_path.is_file():
+        raw = p_path.read_bytes()
+        if not p_sha or hashlib.sha256(raw).hexdigest() == p_sha:
+            try:
+                pdoc = json.loads(raw.decode("utf-8"))
+                pr = pdoc.get("receive_time_utc_range_ns")
+                if isinstance(pr, dict) and isinstance(pr.get("min"), int) and isinstance(pr.get("max"), int):
+                    is_closed = str(pdoc.get("state") or "") == "closed"
+                    pending_zero = int((part.get("counts") or {}).get("pending") or 0) == 0
+                    return int(pr["min"]), int(pr["max"]), bool(is_closed and pending_zero)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                pass
+    return None, None, False
+
+
+def _partition_provably_outside_window(
+    p_min: int | None,
+    p_max: int | None,
+    bounds_complete: bool,
+    *,
+    min_utc_ns: int | None,
+    max_utc_ns: int | None,
+    use_exchange_time: bool = False,
+) -> bool:
+    """Return True ONLY when partition bounds strictly prove zero overlap with [min_utc_ns, max_utc_ns)."""
+    if min_utc_ns is None and max_utc_ns is None:
+        return False
+    if use_exchange_time:
+        if not bounds_complete or p_min is None or p_max is None:
+            return False
+        if max_utc_ns is not None and p_min >= max_utc_ns:
+            return True
+        if min_utc_ns is not None and p_max < min_utc_ns:
+            return True
+        return False
+    # Receive time: lower bound p_min is monotonic even for open partitions!
+    if max_utc_ns is not None and p_min is not None and p_min > 0 and p_min >= max_utc_ns:
+        return True
+    if bounds_complete and min_utc_ns is not None and p_max is not None and p_max > 0 and p_max < min_utc_ns:
+        return True
+    return False
 
 
 def inspect_recorder_cache(
@@ -597,11 +707,21 @@ def load_mcp_export_chunks(
     min_utc_ns: int | None = None,
     max_utc_ns: int | None = None,
     allow_partial_cache: bool | None = None,
+    use_exchange_time: bool = False,
+    verify_index_sha: bool = True,
+    coverage_out: dict[str, Any] | None = None,
 ) -> list[VerifiedChunkRef]:
-    """Load and prune verified chunks across publisher mcp-export and portable Go MCP download caches."""
+    """Load and prune verified chunks across publisher mcp-export and portable Go MCP download caches.
+
+    When allow_partial_cache=False (strict mode), any in-window (or unprovably out-of-window)
+    partition missing chunks.jsonl, any chunks.jsonl failing SHA-256 verification, any pending
+    in-window chunk, or any missing ready raw chunk raises RecorderCoverageError / RecorderArtifactError.
+    """
     export_root = Path(export_root)
+    revision_id = ""
     if revision_manifest_path is None:
         latest = json.loads((export_root / "latest.json").read_text(encoding="utf-8"))
+        revision_id = str(latest.get("revision_id") or "")
         revision_manifest_path = export_root / str(latest["manifest_rel_path"])
         manifest_bytes = revision_manifest_path.read_bytes()
         expected_sha = latest.get("manifest_sha256")
@@ -612,6 +732,7 @@ def load_mcp_export_chunks(
         manifest = json.loads(manifest_bytes.decode("utf-8"))
     else:
         manifest = json.loads(Path(revision_manifest_path).read_text(encoding="utf-8"))
+        revision_id = str(manifest.get("revision_id") or "")
     archive_targets = {
         tid: Path(str(info["local_path"]))
         for tid, info in manifest.get("archive_targets", {}).items()
@@ -622,90 +743,198 @@ def load_mcp_export_chunks(
         if stream_filter is not None
         else None
     )
+    coverage: dict[str, Any] = {
+        "revision_id": revision_id,
+        "expected_partitions": [],
+        "pruned_out_of_window_partitions": [],
+        "missing_partition_indexes": [],
+        "unknown_bound_partitions": [],
+        "missing_in_window_chunks": [],
+        "pending_in_window_chunks": [],
+        "verified_in_window_chunks": 0,
+    }
     refs: list[VerifiedChunkRef] = []
     seen_chunks: set[str] = set()
+    # In strict mode (allow_partial_cache=False), never skip missing partition indexes silently!
+    strict_requested = allow_partial_cache is False
+
     for part in manifest.get("partitions", []):
         part_market = str(part.get("market", ""))
+        part_id = str(part.get("partition_id", ""))
         if not _partition_matches_market_filter(part_market, market_filter):
             continue
-        chunks_jsonl, layout = _resolve_chunks_index_for_partition(export_root, part)
-        if chunks_jsonl is None or not chunks_jsonl.is_file():
+
+        p_min, p_max, p_complete = _partition_time_envelope(
+            export_root, part, use_exchange_time=use_exchange_time
+        )
+        if _partition_provably_outside_window(
+            p_min,
+            p_max,
+            p_complete,
+            min_utc_ns=min_utc_ns,
+            max_utc_ns=max_utc_ns,
+            use_exchange_time=use_exchange_time,
+        ):
+            coverage["pruned_out_of_window_partitions"].append(f"{part_market}/{part_id}")
             continue
+
+        coverage["expected_partitions"].append(f"{part_market}/{part_id}")
+        if not p_complete:
+            coverage["unknown_bound_partitions"].append(f"{part_market}/{part_id}")
+
+        chunks_jsonl, layout, expected_chunks_sha = _resolve_partition_artifact(
+            export_root, part, "chunks_jsonl", "chunks.jsonl"
+        )
+        if chunks_jsonl is None or not chunks_jsonl.is_file():
+            coverage["missing_partition_indexes"].append(
+                {
+                    "market": part_market,
+                    "partition_id": part_id,
+                    "expected_sha256": expected_chunks_sha,
+                    "bounds_known": p_min is not None and p_max is not None,
+                }
+            )
+            continue
+
+        raw_chunks_bytes = chunks_jsonl.read_bytes()
+        if verify_index_sha and expected_chunks_sha:
+            actual_chunks_sha = hashlib.sha256(raw_chunks_bytes).hexdigest()
+            if actual_chunks_sha != expected_chunks_sha:
+                raise RecorderArtifactError(
+                    f"chunks.jsonl sha256 mismatch for {part_market}/{part_id}: "
+                    f"{actual_chunks_sha} != {expected_chunks_sha}"
+                )
+
         partial_ok = (layout == "go_local_cache") if allow_partial_cache is None else bool(allow_partial_cache)
         active_roots = (
-            _resolve_candidate_archive_roots(manifest, part_market, str(part["partition_id"]))
+            _resolve_candidate_archive_roots(manifest, part_market, part_id)
             if layout != "go_local_cache"
             else []
         )
-        with chunks_jsonl.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                if not line.strip():
-                    continue
-                row = json.loads(line)
-                cid = str(row["chunk_id"])
-                if cid in seen_chunks or not row.get("ready", False):
-                    continue
-                tr = row.get("receive_time_utc_range_ns") or {}
-                c_min = int(tr["min"]) if tr.get("min") is not None else None
-                c_max = int(tr["max"]) if tr.get("max") is not None else None
-                if not _matches_chunk_filters(
-                    c_market=str(row["market"]),
-                    c_symbol=str(row["symbol"]),
-                    c_stream=str(row["stream"]),
-                    c_min=c_min,
-                    c_max=c_max,
-                    market_filter=market_filter,
-                    symbol_filter=symbol_filter,
-                    norm_stream_filter=norm_stream_filter,
-                    min_utc_ns=min_utc_ns,
-                    max_utc_ns=max_utc_ns,
-                ):
-                    continue
-                artifact: Path | None = None
-                sid = row.get("storage_id")
-                t_rel = row.get("target_relative_path")
-                if sid and t_rel:
-                    go_storage_cand = export_root / "storage" / str(sid) / str(t_rel)
-                    if go_storage_cand.is_file():
-                        artifact = go_storage_cand
-                if artifact is None and layout != "go_local_cache":
-                    if sid and t_rel and str(sid) in archive_targets:
-                        cand = archive_targets[str(sid)] / str(t_rel)
-                        if cand.is_file():
-                            artifact = cand
-                    if artifact is None:
-                        for ar in active_roots:
-                            mfile = ar / "manifests" / f"{cid}.manifest.json"
-                            if mfile.is_file():
-                                mdoc = json.loads(mfile.read_text(encoding="utf-8"))
-                                cand = ar / str(mdoc["relative_path"])
-                                if cand.is_file():
-                                    artifact = cand
-                                    break
-                if artifact is None:
-                    if partial_ok:
-                        continue
-                    raise RecorderArtifactError(
-                        f"Sealed artifact for ready chunk {cid} not found on archive or active roots"
-                    )
-                seen_chunks.add(cid)
-                refs.append(
-                    VerifiedChunkRef(
-                        chunk_id=cid,
-                        artifact_path=artifact,
-                        market=str(row["market"]),
-                        symbol=str(row["symbol"]),
-                        stream=str(row["stream"]),
-                        stored_bytes=int(row["stored_bytes"]),
-                        stored_sha256=str(row["stored_sha256"]),
-                        uncompressed_sha256=str(row["uncompressed_sha256"]),
-                        created_at_utc_ns=int(row["created_at_utc_ns"]),
-                        receive_min_ns=c_min,
-                        receive_max_ns=c_max,
-                        complete=not bool(row.get("gap", False)),
-                        gap=bool(row.get("gap", False)),
-                    )
+        for line in raw_chunks_bytes.decode("utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            cid = str(row["chunk_id"])
+            if cid in seen_chunks:
+                continue
+            tr = row.get("receive_time_utc_range_ns") or {}
+            c_min = int(tr["min"]) if tr.get("min") is not None else None
+            c_max = int(tr["max"]) if tr.get("max") is not None else None
+
+            if use_exchange_time:
+                ex_min, ex_max = _extract_chunk_exchange_range_ns(row)
+                if ex_min is not None and ex_max is not None:
+                    f_min, f_max = ex_min, ex_max
+                else:
+                    # Conservative cushion (60s) when exchange_time_ranges absent so late-received records are retained.
+                    f_min = (c_min - 60_000_000_000) if c_min is not None else None
+                    f_max = (c_max + 60_000_000_000) if c_max is not None else None
+            else:
+                f_min, f_max = c_min, c_max
+
+            if not _matches_chunk_filters(
+                c_market=str(row["market"]),
+                c_symbol=str(row["symbol"]),
+                c_stream=str(row["stream"]),
+                c_min=f_min,
+                c_max=f_max,
+                market_filter=market_filter,
+                symbol_filter=symbol_filter,
+                norm_stream_filter=norm_stream_filter,
+                min_utc_ns=min_utc_ns,
+                max_utc_ns=max_utc_ns,
+            ):
+                continue
+
+            if not row.get("ready", False):
+                coverage["pending_in_window_chunks"].append(
+                    {
+                        "chunk_id": cid,
+                        "partition_id": part_id,
+                        "market": str(row.get("market", "")),
+                        "symbol": str(row.get("symbol", "")),
+                        "stream": str(row.get("stream", "")),
+                        "pending_reason": row.get("pending_reason"),
+                    }
                 )
+                continue
+
+            artifact: Path | None = None
+            sid = row.get("storage_id")
+            t_rel = row.get("target_relative_path")
+            if sid and t_rel:
+                go_storage_cand = export_root / "storage" / str(sid) / str(t_rel)
+                if go_storage_cand.is_file():
+                    artifact = go_storage_cand
+            if artifact is None and layout != "go_local_cache":
+                if sid and t_rel and str(sid) in archive_targets:
+                    cand = archive_targets[str(sid)] / str(t_rel)
+                    if cand.is_file():
+                        artifact = cand
+                if artifact is None:
+                    for ar in active_roots:
+                        mfile = ar / "manifests" / f"{cid}.manifest.json"
+                        if mfile.is_file():
+                            mdoc = json.loads(mfile.read_text(encoding="utf-8"))
+                            cand = ar / str(mdoc["relative_path"])
+                            if cand.is_file():
+                                artifact = cand
+                                break
+            if artifact is None:
+                coverage["missing_in_window_chunks"].append(
+                    {
+                        "chunk_id": cid,
+                        "partition_id": part_id,
+                        "market": str(row.get("market", "")),
+                        "symbol": str(row.get("symbol", "")),
+                        "stream": str(row.get("stream", "")),
+                    }
+                )
+                if partial_ok:
+                    continue
+                if coverage_out is not None:
+                    coverage_out.update(coverage)
+                raise RecorderCoverageError(
+                    f"Sealed artifact for ready in-window chunk {cid} not found on archive or local cache",
+                    coverage=coverage,
+                )
+            seen_chunks.add(cid)
+            coverage["verified_in_window_chunks"] += 1
+            refs.append(
+                VerifiedChunkRef(
+                    chunk_id=cid,
+                    artifact_path=artifact,
+                    market=str(row["market"]),
+                    symbol=str(row["symbol"]),
+                    stream=str(row["stream"]),
+                    stored_bytes=int(row["stored_bytes"]),
+                    stored_sha256=str(row["stored_sha256"]),
+                    uncompressed_sha256=str(row["uncompressed_sha256"]),
+                    created_at_utc_ns=int(row["created_at_utc_ns"]),
+                    receive_min_ns=c_min,
+                    receive_max_ns=c_max,
+                    complete=not bool(row.get("gap", False)),
+                    gap=bool(row.get("gap", False)),
+                )
+            )
+
+    if coverage_out is not None:
+        coverage_out.update(coverage)
+
+    if strict_requested:
+        missing_parts = coverage["missing_partition_indexes"]
+        missing_chunks_list = coverage["missing_in_window_chunks"]
+        pending_chunks_list = coverage["pending_in_window_chunks"]
+        if missing_parts or missing_chunks_list or pending_chunks_list:
+            raise RecorderCoverageError(
+                f"Strict coverage failed for revision {revision_id}: "
+                f"missing_partition_indexes={len(missing_parts)}, "
+                f"missing_in_window_chunks={len(missing_chunks_list)}, "
+                f"pending_in_window_chunks={len(pending_chunks_list)}",
+                coverage=coverage,
+            )
+
     refs.sort(key=lambda r: (r.created_at_utc_ns, r.chunk_id))
     return refs
 
@@ -719,6 +948,7 @@ def read_recorder_events(
     min_utc_ns: int | None = None,
     max_utc_ns: int | None = None,
     verify_hashes: bool = True,
+    filter_by_receive_time: bool = True,
 ) -> list[FeedEvent]:
     """Decode, filter [min_utc_ns, max_utc_ns), and causally sort BMD FeedEvents."""
     norm_stream_filter = (
@@ -730,10 +960,11 @@ def read_recorder_events(
     ordinal = 0
     for chunk in chunks:
         for env in iter_raw_chunk_records(chunk, verify_hashes=verify_hashes):
-            if min_utc_ns is not None and env.receive_time_utc_ns < min_utc_ns:
-                continue
-            if max_utc_ns is not None and env.receive_time_utc_ns >= max_utc_ns:
-                continue
+            if filter_by_receive_time:
+                if min_utc_ns is not None and env.receive_time_utc_ns < min_utc_ns:
+                    continue
+                if max_utc_ns is not None and env.receive_time_utc_ns >= max_utc_ns:
+                    continue
             mkt = _parse_market(env.market)
             if market_filter and mkt not in market_filter:
                 continue

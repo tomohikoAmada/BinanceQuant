@@ -24,6 +24,7 @@ import {
   queryTradeAnalytics,
   queryTradeKlines,
   runIsolatedBenchmark,
+  startArchiveIndexTask,
   startBrowserImportTask,
   startImportTask,
 } from "./api";
@@ -95,6 +96,79 @@ function nsToInputUtc(nsStr: string | null | undefined, fallback: string): strin
   }
 }
 
+function sanitizeDownloadError(raw: string): { summary: string; detail: string } {
+  const cleaned = raw
+    .replace(/<!doctype[^>]*>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\?[^\s"')]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const detail = cleaned.length > 400 ? `${cleaned.slice(0, 400)}…` : cleaned;
+  const lower = cleaned.toLowerCase();
+  if (lower.includes("403") || lower.includes("forbidden")) {
+    return {
+      summary: "读取远端分区索引失败（HTTP 403 权限拒绝），未创建下载任务。",
+      detail,
+    };
+  }
+  if (lower.includes("404") || lower.includes("not found")) {
+    return {
+      summary: "目标修订或分区清单不存在（HTTP 404），未创建下载任务。",
+      detail,
+    };
+  }
+  if (lower.includes("timeout") || lower.includes("deadline") || lower.includes("connect")) {
+    return {
+      summary: "连接远端 Recorder 归档源超时或网络不可达，未创建下载任务。",
+      detail,
+    };
+  }
+  return {
+    summary: `下载预览或提交失败：${detail.slice(0, 140) || "未知错误"}`,
+    detail,
+  };
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  try {
+    if (typeof crypto !== "undefined" && crypto.subtle) {
+      const data = new TextEncoder().encode(text);
+      const digest = await crypto.subtle.digest("SHA-256", data);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+    }
+  } catch {
+    // fallback below
+  }
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `fnv_${(h >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+function deriveArchiveExportScript(researchScript: string): string {
+  const sep = researchScript.includes("\\") ? "\\" : "/";
+  const idx = researchScript.lastIndexOf(sep);
+  if (idx >= 0) {
+    return `${researchScript.slice(0, idx + 1)}bq_export_archive_jsonl.py`;
+  }
+  return "scripts/bq_export_archive_jsonl.py";
+}
+
+interface RecorderJobMeta {
+  market: string;
+  symbol: string;
+  streams: string[];
+  start_utc_ns: string | null;
+  end_utc_ns: string | null;
+  revision_id: string | null;
+}
+
 interface AppState {
   cfg: WorkbenchConfig | null;
   diag: ToolchainDiagnostics | null;
@@ -125,6 +199,8 @@ interface AppState {
   sessionVersion: number;
   cursorRequestSeq: number;
   fullTimelineStepsNs: string[];
+  l2TotalFrames: number;
+  l2PageOffset: number;
   cursorIndex: number;
   isPlaying: boolean;
   playbackMode: "market_time" | "event_step";
@@ -146,6 +222,7 @@ interface AppState {
   // Background tasks & modal download state
   tasks: BackgroundTaskSnapshot[];
   remoteRecorderJobs: Array<Record<string, unknown>>;
+  recorderJobMeta: Record<string, RecorderJobMeta>;
   taskPollTimer: number | null;
   downloadModalOpen: boolean;
   tasksModalOpen: boolean;
@@ -156,6 +233,9 @@ interface AppState {
   dlStartUtc: string;
   dlEndUtc: string;
   dlPreview: DownloadPlanPreview | null;
+  previewRequestSeq: number;
+  dlPreviewLoading: boolean;
+  dlSubmitting: boolean;
   lastFocusTriggerId: string | null;
 
   // Research & Benchmark state
@@ -208,6 +288,8 @@ const state: AppState = {
   sessionVersion: 0,
   cursorRequestSeq: 0,
   fullTimelineStepsNs: [],
+  l2TotalFrames: 0,
+  l2PageOffset: 0,
   cursorIndex: 0,
   isPlaying: false,
   playbackMode: "event_step",
@@ -228,6 +310,7 @@ const state: AppState = {
 
   tasks: [],
   remoteRecorderJobs: [],
+  recorderJobMeta: {},
   taskPollTimer: null,
   downloadModalOpen: false,
   tasksModalOpen: false,
@@ -238,6 +321,9 @@ const state: AppState = {
   dlStartUtc: "2026-11-15T14:24",
   dlEndUtc: "2026-11-15T15:24",
   dlPreview: null,
+  previewRequestSeq: 0,
+  dlPreviewLoading: false,
+  dlSubmitting: false,
   lastFocusTriggerId: null,
 
   freezeConfirmOpen: false,
@@ -292,17 +378,29 @@ function bumpSession(): number {
   state.l2AsOf = null;
   state.recentTrades = [];
   state.fullTimelineStepsNs = [];
+  state.l2TotalFrames = 0;
+  state.l2PageOffset = 0;
   state.cursorIndex = 0;
   state.hoverInfo = null;
   state.selectedDepthRow = null;
   return state.sessionVersion;
 }
 
+function isRecorderJobActive(job: Record<string, unknown>): boolean {
+  const st = String(job.status ?? job.state ?? "").toLowerCase();
+  return st === "queued" || st === "running" || st === "in_progress";
+}
+
 async function pollTasksOnce(): Promise<void> {
   try {
     state.tasks = await getBackgroundTasks();
-    const active = state.tasks.some((t) => ["queued", "running", "cancel_requested"].includes(t.state));
-    if (!active && state.taskPollTimer !== null) {
+    const hasActiveRecorder = state.remoteRecorderJobs.some(isRecorderJobActive);
+    if (isTauriRuntime() && state.cfg && (hasActiveRecorder || state.tasksModalOpen)) {
+      await refreshRemoteRecorderJobs(false);
+    }
+    const localActive = state.tasks.some((t) => ["queued", "running", "cancel_requested"].includes(t.state));
+    const remoteActive = state.remoteRecorderJobs.some(isRecorderJobActive);
+    if (!localActive && !remoteActive && state.taskPollTimer !== null) {
       window.clearInterval(state.taskPollTimer);
       state.taskPollTimer = null;
     }
@@ -317,17 +415,23 @@ function ensureTaskPolling(): void {
   if (state.taskPollTimer === null) {
     state.taskPollTimer = window.setInterval(() => {
       void pollTasksOnce();
-    }, 600);
+    }, 800);
   }
 }
 
 function updateTopbarTaskBadge(): void {
   const btn = document.getElementById("btn-open-tasks");
   if (!btn) return;
-  const runningCount = state.tasks.filter((t) =>
+  const localRunning = state.tasks.filter((t) =>
     ["queued", "running", "cancel_requested"].includes(t.state),
   ).length;
-  const failedCount = state.tasks.filter((t) => t.state === "failed").length;
+  const remoteRunning = state.remoteRecorderJobs.filter(isRecorderJobActive).length;
+  const runningCount = localRunning + remoteRunning;
+  const localFailed = state.tasks.filter((t) => t.state === "failed").length;
+  const remoteFailed = state.remoteRecorderJobs.filter(
+    (j) => String(j.status ?? j.state ?? "").toLowerCase() === "failed",
+  ).length;
+  const failedCount = localFailed + remoteFailed;
   const label = runningCount > 0 ? `任务 (${runningCount} 运行中)` : failedCount > 0 ? `任务 (${failedCount} 失败)` : "任务";
   btn.textContent = label;
   btn.classList.toggle("danger", failedCount > 0 && runningCount === 0);
@@ -410,10 +514,63 @@ async function buildTimelineStepsForCurrentTrack(ver: number): Promise<void> {
     state.trackMode = "trade_klines";
   }
 
+  state.l2TotalFrames = fullL2.total_frames_in_window;
   const steps = new Set<string>();
-  if (state.trackMode === "l2_orderbook" && fullL2.frames.length) {
-    for (const f of fullL2.frames) {
-      steps.add(state.clockMode === "exchange_diagnostic" ? f.exch_ts_ns : f.ts_ns);
+  if (state.trackMode === "l2_orderbook" && fullL2.total_frames_in_window > 0) {
+    const pushL2Steps = (frames: L2FramesResponse["frames"]) => {
+      for (const f of frames) {
+        const ts = state.clockMode === "exchange_diagnostic" ? f.exch_ts_ns : f.ts_ns;
+        if (ts) steps.add(ts);
+      }
+    };
+    pushL2Steps(fullL2.frames);
+    const total = fullL2.total_frames_in_window;
+    const pageSize = 5000;
+    if (total > fullL2.frames.length) {
+      if (total <= 100_000) {
+        // Exact frame-by-frame pagination all the way to the true long-window tail (e.g., 7,012 frames).
+        for (let offset = fullL2.frames.length; offset < total; offset += pageSize) {
+          const nextPage = await queryL2Frames({
+            dataRoot: state.dataRoot,
+            revisionId: revId,
+            market: state.market,
+            symbol: state.symbol,
+            clockMode: state.clockMode,
+            visibleCutoffNs: null,
+            limit: pageSize,
+            offset,
+          });
+          if (ver !== state.sessionVersion) return;
+          if (!nextPage.frames.length) break;
+          pushL2Steps(nextPage.frames);
+        }
+      } else {
+        // Very long window (>100k frames): sample evenly spaced pages + always include exact tail page.
+        const maxExtraPages = 19;
+        const stride = Math.max(pageSize, Math.floor((total - pageSize) / maxExtraPages));
+        const offsets = new Set<number>();
+        for (let off = pageSize; off < total - pageSize; off += stride) {
+          offsets.add(off);
+        }
+        offsets.add(Math.max(0, total - pageSize));
+        for (const offset of Array.from(offsets).sort((a, b) => a - b)) {
+          const nextPage = await queryL2Frames({
+            dataRoot: state.dataRoot,
+            revisionId: revId,
+            market: state.market,
+            symbol: state.symbol,
+            clockMode: state.clockMode,
+            visibleCutoffNs: null,
+            limit: pageSize,
+            offset,
+          });
+          if (ver !== state.sessionVersion) return;
+          pushL2Steps(nextPage.frames);
+        }
+      }
+    }
+    if (fullL2.t1_ns && fullL2.t1_ns !== "0") {
+      steps.add(fullL2.t1_ns);
     }
   } else if (state.trackMode === "trade_klines" && fullKlines.bars.length) {
     // Include each minute open AND each minute close (plus first trade receive time if available)
@@ -467,6 +624,18 @@ async function refreshVisibleSnapshot(fitContent = false): Promise<void> {
     (state.fullTimelineStepsNs.length
       ? state.fullTimelineStepsNs[state.fullTimelineStepsNs.length - 1]
       : null);
+  const l2PageLimit = 2000;
+  let l2Offset = 0;
+  if (state.trackMode === "l2_orderbook" && state.l2TotalFrames > l2PageLimit) {
+    if (state.viewMode === "causal_replay") {
+      const approxIdx = Math.min(state.cursorIndex, Math.max(0, state.l2TotalFrames - 1));
+      l2Offset = Math.max(0, approxIdx - (l2PageLimit - 1));
+    } else {
+      // Historical full window: show tail page reaching the final frame of the long window
+      l2Offset = Math.max(0, state.l2TotalFrames - l2PageLimit);
+    }
+  }
+  state.l2PageOffset = l2Offset;
 
   try {
     const [qd, kd, analytics, liq, l2List, recent, l2AsOf, cmp] = await Promise.all([
@@ -513,7 +682,8 @@ async function refreshVisibleSnapshot(fitContent = false): Promise<void> {
         symbol: state.symbol,
         clockMode: state.clockMode,
         visibleCutoffNs: cutNs,
-        limit: 2000,
+        limit: l2PageLimit,
+        offset: l2Offset,
       }),
       queryRecentTrades({
         dataRoot: state.dataRoot,
@@ -681,8 +851,18 @@ function openDownloadModal(triggerId: string): void {
   }
 }
 
+function invalidateDownloadPreview(): void {
+  state.previewRequestSeq += 1;
+  state.dlPreviewLoading = false;
+  state.dlPreview = null;
+  const submitBtn = document.getElementById("btn-dl-submit") as HTMLButtonElement | null;
+  if (submitBtn) submitBtn.disabled = true;
+}
+
 function closeDownloadModal(): void {
   state.downloadModalOpen = false;
+  state.previewRequestSeq += 1;
+  state.dlPreviewLoading = false;
   const dlg = document.getElementById("download-dialog") as HTMLDialogElement | null;
   if (dlg?.open) dlg.close();
   if (state.pausedByModal) {
@@ -713,14 +893,18 @@ function closeTasksModal(): void {
 }
 
 async function computeDownloadPreview(): Promise<void> {
+  state.previewRequestSeq += 1;
+  const reqSeq = state.previewRequestSeq;
   const asOfNow = new Date().toISOString();
+  const sym = state.dlSymbol.trim().toUpperCase();
   const streams = Array.from(state.dlStreams).filter((s) => !(state.dlMarket === "spot" && s === "liquidation"));
   if (!streams.length) {
+    state.dlPreviewLoading = false;
     state.dlPreview = {
       mode: state.downloadMode,
       as_of_now_utc: asOfNow,
       market: state.dlMarket,
-      symbol: state.dlSymbol,
+      symbol: sym,
       streams: [],
       include_baseline: false,
       start_utc_ns: "0",
@@ -744,11 +928,12 @@ async function computeDownloadPreview(): Promise<void> {
       : isoToNs(state.dlEndUtc);
 
   if (!startNs || !endNs || BigInt(endNs) <= BigInt(startNs)) {
+    state.dlPreviewLoading = false;
     state.dlPreview = {
       mode: state.downloadMode,
       as_of_now_utc: asOfNow,
       market: state.dlMarket,
-      symbol: state.dlSymbol,
+      symbol: sym,
       streams,
       include_baseline: streams.includes("diff_depth"),
       start_utc_ns: startNs ?? "0",
@@ -769,19 +954,26 @@ async function computeDownloadPreview(): Promise<void> {
   const reqArgs: Record<string, unknown> = {
     action: "estimate",
     market: state.dlMarket,
-    symbols: [state.dlSymbol.trim().toUpperCase()],
+    symbols: [sym],
     streams,
     start_utc_ns: startNs,
     end_utc_ns: endNs,
     include_baseline: includeBaseline,
     offline: state.offline,
   };
-  if (state.dataInsp?.revision_id) {
+  // In offline mode, bind local revision_id if present; in online mode, let Recorder resolve the latest immutable revision
+  // and then strictly lock that resolved revision_id onto the preview & subsequent prefetch submission!
+  if (state.offline && state.dataInsp?.revision_id) {
     reqArgs.revision_id = state.dataInsp.revision_id;
   }
 
+  state.dlPreviewLoading = true;
+  state.dlPreview = null;
+  renderDownloadDialogBody();
+
   let estResp: Record<string, unknown> | null = null;
   let estErr: string | null = null;
+  let estErrDetail: string | null = null;
   if (isTauriRuntime() && state.cfg) {
     try {
       estResp = await mcpCallTool({
@@ -793,65 +985,165 @@ async function computeDownloadPreview(): Promise<void> {
         arguments: reqArgs,
       });
     } catch (e) {
-      estErr = String(e);
+      const sanitized = sanitizeDownloadError(String(e));
+      estErr = sanitized.summary;
+      estErrDetail = sanitized.detail;
     }
   }
 
-  const planStr = JSON.stringify(reqArgs);
-  const planDigest = `plan_${planStr.length}_${BigInt(startNs).toString(16).slice(-6)}_${BigInt(endNs).toString(16).slice(-6)}`;
-  const summaryText = estResp
-    ? `固定截点 ${asOfNow} · 修订 ${String(estResp.revision_id ?? state.dataInsp?.revision_id ?? "未锁定")} · 预计净下载对象 ${String(estResp.missing_chunks ?? estResp.chunks_to_download ?? "未知")} · 预计字节 ${estResp.estimated_bytes !== undefined ? formatBytes(Number(estResp.estimated_bytes)) : "未知"}（${state.offline ? "离线本地核验，0 次网络请求" : "在线估算完成"}）`
-    : `固定截点 ${asOfNow} · ${state.dlMarket.toUpperCase()} ${state.dlSymbol} [${streams.join(", ")}]${includeBaseline ? "（含 L2 快照基线依赖）" : ""} · ${state.offline ? "当前为离线模式（0 次网络请求）" : "浏览器预览可保存离线估算请求 JSON"}`;
+  // Drop stale async response if user changed any parameter, toggled offline, closed modal, or clicked preview again!
+  if (reqSeq !== state.previewRequestSeq) return;
+  state.dlPreviewLoading = false;
+
+  if (estResp && !estErr) {
+    const respStatus = String(estResp.status ?? "").toUpperCase();
+    if (respStatus === "ERROR" || respStatus === "BLOCKED" || respStatus === "FAILED") {
+      const sanitized = sanitizeDownloadError(String(estResp.error ?? estResp.reason ?? estResp.message ?? respStatus));
+      estErr = sanitized.summary;
+      estErrDetail = sanitized.detail;
+    }
+  }
+
+  const nestedEst =
+    estResp && typeof estResp.estimate === "object" && estResp.estimate !== null
+      ? (estResp.estimate as Record<string, unknown>)
+      : null;
+
+  const numOrNull = (v: unknown): number | null => {
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v))) return Number(v);
+    return null;
+  };
+
+  const resolvedRevisionId =
+    String(nestedEst?.revision_id ?? estResp?.revision_id ?? (state.offline ? state.dataInsp?.revision_id ?? "" : "")).trim() ||
+    null;
+
+  // Strictly lock the immutable previewed revision_id into request_arguments so submitDownloadPlan uses the exact same revision!
+  const lockedArgs: Record<string, unknown> = { ...reqArgs };
+  if (resolvedRevisionId) {
+    lockedArgs.revision_id = resolvedRevisionId;
+  }
+
+  const downloadChunks = numOrNull(nestedEst?.download_chunks ?? estResp?.missing_chunks ?? estResp?.chunks_to_download);
+  const totalJobItems = numOrNull(nestedEst?.total_job_items);
+  const alreadyCached = numOrNull(nestedEst?.already_cached_chunks);
+  const estDlBytes = numOrNull(nestedEst?.estimated_download_bytes ?? estResp?.estimated_bytes);
+  const estRawBytes = numOrNull(nestedEst?.estimated_raw_bytes);
+  const estCatBytes = numOrNull(nestedEst?.estimated_catalog_bytes);
+  const unknownSizeCount = numOrNull(nestedEst?.unknown_size_manifest_count);
+  const partialCoverage = Boolean(nestedEst?.partial_coverage);
+  const pendingOmitted = numOrNull(nestedEst?.pending_omitted_count);
+  const gapCount = numOrNull(nestedEst?.gap_count);
+  const warmupNote = typeof nestedEst?.warmup_note === "string" ? nestedEst.warmup_note : null;
+
+  const digestFull = await sha256Hex(JSON.stringify(lockedArgs));
+  if (reqSeq !== state.previewRequestSeq) return;
+  const planDigest = `sha256:${digestFull.slice(0, 12)}`;
+
+  let summaryText: string;
+  if (estResp && !estErr) {
+    const chunksPart =
+      downloadChunks !== null
+        ? `待下载分块 ${downloadChunks.toLocaleString()}${alreadyCached !== null ? `（已缓存 ${alreadyCached.toLocaleString()}）` : ""}${totalJobItems !== null ? ` · 总任务项 ${totalJobItems.toLocaleString()}` : ""}`
+        : "待下载分块 未知";
+    const bytesPart =
+      estDlBytes !== null
+        ? `预计净下载 ${formatBytes(estDlBytes)}${unknownSizeCount && unknownSizeCount > 0 ? `（另有 ${unknownSizeCount} 个未报大小清单项）` : ""}`
+        : "预计净下载 未知";
+    const covNote = partialCoverage
+      ? ` · 部分覆盖${pendingOmitted ? `（未密封 ${pendingOmitted}）` : ""}${gapCount ? `（缺口 ${gapCount}）` : ""}`
+      : "";
+    summaryText = `固定截点 ${asOfNow} · 锁定修订 ${resolvedRevisionId ?? "未锁定"} · ${chunksPart} · ${bytesPart}${covNote}（${state.offline ? "离线本地核验，0 次网络请求" : "在线估算完成"}）`;
+  } else {
+    summaryText = `固定截点 ${asOfNow} · ${state.dlMarket.toUpperCase()} ${sym} [${streams.join(", ")}]${includeBaseline ? "（含 L2 快照基线依赖）" : ""} · ${state.offline ? "当前为离线模式（0 次网络请求）" : "浏览器预览可保存离线估算请求 JSON"}`;
+  }
 
   state.dlPreview = {
     mode: state.downloadMode,
     as_of_now_utc: asOfNow,
     market: state.dlMarket,
-    symbol: state.dlSymbol.trim().toUpperCase(),
+    symbol: sym,
     streams,
     include_baseline: includeBaseline,
     start_utc_ns: startNs,
     end_utc_ns: endNs,
-    revision_id: String(estResp?.revision_id ?? state.dataInsp?.revision_id ?? "") || null,
+    revision_id: resolvedRevisionId,
     offline: state.offline,
-    request_arguments: reqArgs,
+    request_arguments: lockedArgs,
     estimate_response: estResp,
     plan_digest: planDigest,
     summary_text: summaryText,
     error: estErr,
+    error_detail: estErrDetail,
+    download_chunks: downloadChunks,
+    total_job_items: totalJobItems,
+    already_cached_chunks: alreadyCached,
+    estimated_download_bytes: estDlBytes,
+    estimated_raw_bytes: estRawBytes,
+    estimated_catalog_bytes: estCatBytes,
+    unknown_size_manifest_count: unknownSizeCount,
+    partial_coverage: partialCoverage,
+    pending_omitted_count: pendingOmitted,
+    gap_count: gapCount,
+    warmup_note: warmupNote,
   };
   renderDownloadDialogBody();
 }
 
 async function submitDownloadPlan(): Promise<void> {
-  if (!state.dlPreview || state.dlPreview.error) return;
+  if (!state.dlPreview || state.dlPreview.error || state.dlPreviewLoading || state.dlSubmitting) return;
   if (state.offline) {
     setFeedback("err", "已阻断：离线模式下禁止触发在线下载（HTTP 请求数必须为 0）。请切换至在线模式后再提交。");
     renderDownloadDialogBody();
     renderPage();
     return;
   }
+  const preview = state.dlPreview;
   const prefetchArgs: Record<string, unknown> = {
-    ...state.dlPreview.request_arguments,
+    ...preview.request_arguments,
     action: "prefetch",
     offline: false,
   };
+  if (preview.revision_id) {
+    prefetchArgs.revision_id = preview.revision_id;
+  }
   if (isTauriRuntime() && state.cfg) {
-    const res = await runMcpTool("recorder", "manage_local_cache", prefetchArgs, false);
-    if (res) {
-      await refreshRemoteRecorderJobs();
-      closeDownloadModal();
-      openTasksModal("btn-open-tasks");
+    state.dlSubmitting = true;
+    renderDownloadDialogBody();
+    try {
+      const res = await runMcpTool("recorder", "manage_local_cache", prefetchArgs, false);
+      if (res) {
+        const jobObj = (res.job && typeof res.job === "object" ? (res.job as Record<string, unknown>) : null) ?? res;
+        const jobId = String(jobObj.job_id ?? jobObj.id ?? "");
+        if (jobId) {
+          state.recorderJobMeta[jobId] = {
+            market: preview.market,
+            symbol: preview.symbol,
+            streams: [...preview.streams],
+            start_utc_ns: preview.start_utc_ns,
+            end_utc_ns: preview.end_utc_ns,
+            revision_id: preview.revision_id,
+          };
+        }
+        await refreshRemoteRecorderJobs(false);
+        ensureTaskPolling();
+        closeDownloadModal();
+        openTasksModal("btn-open-tasks");
+      }
+    } finally {
+      state.dlSubmitting = false;
+      if (state.downloadModalOpen) renderDownloadDialogBody();
     }
   } else {
     // Browser preview: export the exact canonical plan JSON
-    const blob = new Blob([JSON.stringify({ plan: state.dlPreview, prefetch_arguments: prefetchArgs }, null, 2)], {
+    const blob = new Blob([JSON.stringify({ plan: preview, prefetch_arguments: prefetchArgs }, null, 2)], {
       type: "application/json",
     });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `download_plan_${state.dlPreview.market}_${state.dlPreview.symbol}.json`;
+    a.download = `download_plan_${preview.market}_${preview.symbol}.json`;
     a.click();
     URL.revokeObjectURL(url);
     setFeedback("ok", "已保存规范下载计划 JSON（桌面端将直接提交至 Recorder Go JobCoordinator）。");
@@ -859,7 +1151,7 @@ async function submitDownloadPlan(): Promise<void> {
   }
 }
 
-async function refreshRemoteRecorderJobs(): Promise<void> {
+async function refreshRemoteRecorderJobs(rerender = true): Promise<void> {
   if (!isTauriRuntime() || !state.cfg) return;
   try {
     const res = await mcpCallTool({
@@ -872,7 +1164,11 @@ async function refreshRemoteRecorderJobs(): Promise<void> {
     });
     const jobs = Array.isArray(res.jobs) ? (res.jobs as Array<Record<string, unknown>>) : [];
     state.remoteRecorderJobs = jobs;
-    if (state.tasksModalOpen) renderTasksDialogBody();
+    if (jobs.some(isRecorderJobActive)) {
+      ensureTaskPolling();
+    }
+    updateTopbarTaskBadge();
+    if (rerender && state.tasksModalOpen) renderTasksDialogBody();
   } catch {
     // ignore if recorder binary unavailable
   }
@@ -932,6 +1228,21 @@ function renderL2LadderCard(): string {
         </div>
         <div class="card-pad">
           <p class="sub">当前标的尚未导入 L2 盘口帧。可从“数据目录”导入真实盘口归档或通过下载面板补齐。</p>
+        </div>
+      </article>
+    `;
+  }
+
+  if (asOf.status === "MISSING_EXCHANGE_TIME") {
+    return `
+      <article class="card">
+        <div class="card-head">
+          <h2>十档盘口深度 (L2)</h2>
+          <span class="tag warn">缺少交易所时间戳</span>
+        </div>
+        <div class="card-pad col-stack" style="gap:8px;">
+          <div class="note-box warn">${esc(asOf.message ?? "当前 L2 盘口帧缺少原始交易所时间戳（已留空，禁止以接收时间伪造）。")}</div>
+          <div class="sub">总帧数 ${asOf.total_frames_for_symbol} · 缺失交易所时间戳 ${asOf.missing_exchange_ts_count ?? asOf.total_frames_for_symbol} 帧 · 请切换“策略可见时间（接收时钟）”查看。</div>
         </div>
       </article>
     `;
@@ -1041,7 +1352,7 @@ function renderL2LadderCard(): string {
       ${
         state.selectedDepthRow
           ? `<div class="card-pad sub">已选：${state.selectedDepthRow.side === "bid" ? "买" : "卖"}${state.selectedDepthRow.level} · 价 ${state.selectedDepthRow.price.toFixed(2)} · 量 ${state.selectedDepthRow.qty.toFixed(4)} · 名义额 ${formatUsdt(state.selectedDepthRow.notional)}</div>`
-          : `<div class="card-pad sub">帧时刻：${esc(formatNsTimestamp(f.ts_ns, state.timezone))} · 有效档位 买${bids.length}/卖${asks.length}</div>`
+          : `<div class="card-pad sub">接收时刻：${esc(formatNsTimestamp(f.ts_ns, state.timezone))} · 交易所时刻：${f.exch_ts_ns ? esc(formatNsTimestamp(f.exch_ts_ns, state.timezone)) : "缺失（留空）"} · 有效档位 买${bids.length}/卖${asks.length}</div>`
       }
     </article>
   `;
@@ -1129,10 +1440,21 @@ function renderMarketPage(): string {
             <span class="sub">1 分钟自然归桶 · 交易时间归桶 + 接收时钟因果过滤</span>
           </div>
           <div id="chart-legend" class="chart-legend">${renderLegendHtml()}</div>
+          ${
+            state.trackMode === "l2_orderbook" && state.l2Data?.warning
+              ? `<div class="card-pad"><div class="note-box warn">${esc(state.l2Data.warning)}</div></div>`
+              : ""
+          }
           <div id="lwc-main" class="lwc-main-host" aria-label="行情主图"></div>
           <div class="chart-attribution">
             <span>Charting powered by <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">TradingView Lightweight Charts™</a> (v5.3.0 · Apache 2.0)</span>
-            <span class="mono">${klines ? `K 线 ${klines.returned_bars} 根 · 累计成交 ${klines.total_trades_in_window.toLocaleString()} 笔 · 累计量 ${klines.total_volume.toFixed(3)}` : ""}</span>
+            <span class="mono">${
+              state.trackMode === "l2_orderbook" && state.l2Data
+                ? `L2 共 ${state.l2Data.total_frames_in_window.toLocaleString()} 帧 · 当前页 ${state.l2PageOffset + 1}–${state.l2PageOffset + state.l2Data.returned_frames}${state.l2Data.missing_exchange_ts_count ? ` · 缺交易所时间戳 ${state.l2Data.missing_exchange_ts_count}` : ""}`
+                : klines
+                  ? `K 线 ${klines.returned_bars} 根 · 累计成交 ${klines.total_trades_in_window.toLocaleString()} 笔 · 累计量 ${klines.total_volume.toFixed(3)}`
+                  : ""
+            }</span>
           </div>
         </article>
 
@@ -1329,7 +1651,7 @@ function renderMarketPage(): string {
             ${
               state.freezeConfirmOpen
                 ? `<div class="note-box">
-                     <b>确认冻结研究数据集：</b> 市场=${esc(state.market)} · 标的=${esc(state.symbol)} · 数据窗 [${esc(formatNsShortTime(state.fullTimelineStepsNs[0], state.timezone))}, ${esc(formatNsShortTime(cut ?? state.fullTimelineStepsNs[state.fullTimelineStepsNs.length - 1], state.timezone))}) · as_of=${esc(formatNsTimestamp(cut, state.timezone))}
+                     <b>确认冻结研究数据集：</b> 市场=${esc(state.market)} · 标的=${esc(state.symbol)} · 数据窗 [${esc(formatNsShortTime(state.fullTimelineStepsNs[0], state.timezone))}, ${esc(formatNsShortTime(cut ?? state.fullTimelineStepsNs[state.fullTimelineStepsNs.length - 1], state.timezone))}) · 时钟=${esc(state.clockMode === "strategy_visible" ? "recorder_receive_utc_ns" : "exchange_event_diagnostic")} · 严格完整性=true
                      <div class="row" style="margin-top:8px;">
                        <button id="btn-confirm-freeze" class="sm primary">确认冻结</button>
                        <button id="btn-cancel-freeze" class="sm">取消</button>
@@ -1535,61 +1857,72 @@ function renderDownloadDialogBody(): void {
       <div class="sub">目标目录：<span class="mono">${esc(state.dataRoot)}</span></div>
 
       ${
-        pv
-          ? pv.error
-            ? `<div class="feedback-bar err">${esc(pv.error)}</div>`
-            : `<div class="note-box">
-                 <div><b>计划摘要 (${esc(pv.plan_digest)})</b></div>
-                 <div style="margin-top:4px;">${esc(pv.summary_text)}</div>
-               </div>
-               <details>
-                 <summary class="sub" style="cursor:pointer;">查看将提交的规范 MCP 请求参数</summary>
-                 <pre class="json-box" style="margin-top:6px;">${esc(JSON.stringify(pv.request_arguments, null, 2))}</pre>
-               </details>`
-          : `<div class="sub">请先点击“计算补齐并预览”，核对目标时间窗、数据流与预计下载量后再提交。</div>`
+        state.dlPreviewLoading
+          ? `<div class="note-box">正在向 Recorder 估算目标时间窗与锁定不可变修订…</div>`
+          : pv
+            ? pv.error
+              ? `<div class="feedback-bar err">${esc(pv.error)}</div>
+                 ${
+                   pv.error_detail
+                     ? `<details><summary class="sub" style="cursor:pointer;">查看清理后的技术错误详情</summary><pre class="json-box" style="margin-top:6px;">${esc(pv.error_detail)}</pre></details>`
+                     : ""
+                 }`
+              : `<div class="note-box">
+                   <div><b>计划摘要 (${esc(pv.plan_digest)})</b></div>
+                   <div style="margin-top:4px;">${esc(pv.summary_text)}</div>
+                   ${pv.warmup_note ? `<div class="sub" style="margin-top:4px;">${esc(pv.warmup_note)}</div>` : ""}
+                 </div>
+                 <details>
+                   <summary class="sub" style="cursor:pointer;">查看将提交的规范 MCP 请求参数（已锁定 revision_id）</summary>
+                   <pre class="json-box" style="margin-top:6px;">${esc(JSON.stringify(pv.request_arguments, null, 2))}</pre>
+                 </details>`
+            : `<div class="sub">请先点击“计算补齐并预览”，核对目标时间窗、锁定修订与预计下载量后再提交。</div>`
       }
     </div>
     <div class="dialog-foot">
       <button id="btn-dl-close" title="仅收起弹窗，不影响后台正在运行的任务">收起</button>
-      <button id="btn-dl-preview">计算补齐并预览</button>
-      <button id="btn-dl-submit" class="primary" ${!pv || Boolean(pv.error) || state.offline ? "disabled" : ""} title="${state.offline ? "离线模式下禁止联网下载" : "按同一计划摘要提交下载任务"}">${isTauriRuntime() ? "提交下载任务" : "保存请求 JSON"}</button>
+      <button id="btn-dl-preview" ${state.dlPreviewLoading || state.dlSubmitting ? "disabled" : ""}>${state.dlPreviewLoading ? "估算中…" : "计算补齐并预览"}</button>
+      <button id="btn-dl-submit" class="primary" ${!pv || Boolean(pv.error) || state.offline || state.dlPreviewLoading || state.dlSubmitting ? "disabled" : ""} title="${state.offline ? "离线模式下禁止联网下载" : "按同一不可变 revision_id 与计划摘要提交下载任务"}">${state.dlSubmitting ? "提交中…" : isTauriRuntime() ? "提交下载任务" : "保存请求 JSON"}</button>
     </div>
   `;
 
   document.getElementById("btn-dl-mode-manual")?.addEventListener("click", () => {
     state.downloadMode = "manual";
-    state.dlPreview = null;
+    invalidateDownloadPreview();
     renderDownloadDialogBody();
   });
   document.getElementById("btn-dl-mode-smart")?.addEventListener("click", () => {
     state.downloadMode = "smart_backfill";
-    state.dlPreview = null;
+    invalidateDownloadPreview();
     renderDownloadDialogBody();
   });
   document.getElementById("dl-market")?.addEventListener("change", (ev) => {
     state.dlMarket = (ev.target as HTMLSelectElement).value === "spot" ? "spot" : "usdm";
     if (state.dlMarket === "spot") state.dlStreams.delete("liquidation");
-    state.dlPreview = null;
+    invalidateDownloadPreview();
     renderDownloadDialogBody();
   });
   document.getElementById("dl-symbol")?.addEventListener("input", (ev) => {
     state.dlSymbol = (ev.target as HTMLInputElement).value.toUpperCase();
-    state.dlPreview = null;
+    invalidateDownloadPreview();
   });
   document.querySelectorAll<HTMLInputElement>(".dl-stream-chk").forEach((chk) => {
     chk.addEventListener("change", () => {
       if (chk.checked) state.dlStreams.add(chk.value);
       else state.dlStreams.delete(chk.value);
-      state.dlPreview = null;
+      invalidateDownloadPreview();
+      renderDownloadDialogBody();
     });
   });
   document.getElementById("dl-start-utc")?.addEventListener("change", (ev) => {
     state.dlStartUtc = (ev.target as HTMLInputElement).value;
-    state.dlPreview = null;
+    invalidateDownloadPreview();
+    renderDownloadDialogBody();
   });
   document.getElementById("dl-end-utc")?.addEventListener("change", (ev) => {
     state.dlEndUtc = (ev.target as HTMLInputElement).value;
-    state.dlPreview = null;
+    invalidateDownloadPreview();
+    renderDownloadDialogBody();
   });
   document.getElementById("btn-dl-close")?.addEventListener("click", closeDownloadModal);
   document.getElementById("btn-dl-preview")?.addEventListener("click", () => void computeDownloadPreview());
@@ -1638,15 +1971,29 @@ function renderTasksDialogBody(): void {
         .map((j) => {
           const jid = String(j.job_id ?? j.id ?? "");
           const st = String(j.status ?? j.state ?? "unknown");
-          const canCancel = !["completed", "succeeded", "failed", "canceled"].includes(st.toLowerCase());
+          const stLow = st.toLowerCase();
+          const isActive = stLow === "queued" || stLow === "running" || stLow === "in_progress";
+          const canResume = stLow === "cancelled" || stLow === "canceled" || stLow === "failed";
+          const isCompleted = stLow === "completed" || stLow === "succeeded";
+          const completedItems = Number(j.completed_items ?? 0);
+          const totalItems = Number(j.total_items ?? 0);
+          const pctAttr = totalItems > 0 ? `value="${completedItems}" max="${totalItems}"` : "";
+          const errRaw = j.last_error ? sanitizeDownloadError(String(j.last_error)).detail : "";
           return `
             <div class="task-item">
               <div class="row" style="justify-content:space-between;">
                 <b class="mono">Recorder Job · ${esc(jid)}</b>
-                <span class="tag">${esc(zhStatus(st))}</span>
+                <span class="tag ${isCompleted ? "ok" : stLow === "failed" ? "err" : isActive ? "warn" : "neutral"}">${esc(zhStatus(st))}</span>
               </div>
-              <div class="sub mono">已完成对象 ${esc(j.completed_items ?? 0)}/${esc(j.total_items ?? "?")} · 已校验字节 ${formatBytes(Number(j.completed_bytes ?? 0))}</div>
-              ${canCancel ? `<div><button class="sm danger btn-cancel-rec-job" data-job-id="${esc(jid)}">取消下载任务</button></div>` : ""}
+              <div class="sub mono">修订 ${esc(j.revision_id ?? "—")} · 已完成对象 ${esc(completedItems)}/${esc(totalItems || "?")} · 已校验字节 ${formatBytes(Number(j.completed_bytes ?? 0))}</div>
+              <progress ${pctAttr}></progress>
+              ${errRaw ? `<div class="down" style="font-size:12px;">${esc(errRaw)}</div>` : ""}
+              <div class="row">
+                ${isActive ? `<button class="sm danger btn-cancel-rec-job" data-job-id="${esc(jid)}">取消下载任务</button>` : ""}
+                ${canResume ? `<button class="sm primary btn-resume-rec-job" data-job-id="${esc(jid)}">恢复下载 (核对并补下)</button>` : ""}
+                ${isCompleted ? `<button class="sm btn-verify-rec-archive" data-job-id="${esc(jid)}">校验归档</button>` : ""}
+                ${isCompleted ? `<button class="sm primary btn-index-rec-archive" data-job-id="${esc(jid)}">建立索引并打开行情</button>` : ""}
+              </div>
             </div>
           `;
         })
@@ -1684,8 +2031,20 @@ function renderTasksDialogBody(): void {
   });
   document.querySelectorAll<HTMLButtonElement>(".btn-open-in-market").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      const tid = btn.dataset.taskId;
+      const task = state.tasks.find((t) => t.id === tid);
+      const refObj = task?.result_ref;
+      if (refObj && typeof refObj.market === "string" && refObj.market) {
+        const rm = refObj.market.toUpperCase();
+        state.market = rm === "USDM" || rm === "USD_M_PERPETUAL" ? "USD_M" : rm;
+      }
+      if (refObj && typeof refObj.symbol === "string" && refObj.symbol) {
+        state.symbol = refObj.symbol.toUpperCase();
+      }
       closeTasksModal();
       state.page = "market_overview";
+      bumpSession();
+      await refreshAllDirectories();
       await loadFullMarketData();
     });
   });
@@ -1695,6 +2054,60 @@ function renderTasksDialogBody(): void {
       if (!jid) return;
       await runMcpTool("recorder", "manage_local_cache", { action: "cancel", job_id: jid, offline: state.offline }, false);
       await refreshRemoteRecorderJobs();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>(".btn-resume-rec-job").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const jid = btn.dataset.jobId;
+      if (!jid) return;
+      if (state.offline) {
+        setFeedback("err", "已阻断：离线模式下禁止恢复远端下载，请先切换至在线模式。");
+        renderPage();
+        return;
+      }
+      await runMcpTool("recorder", "manage_local_cache", { action: "resume", job_id: jid, offline: false }, false);
+      await refreshRemoteRecorderJobs();
+      ensureTaskPolling();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>(".btn-verify-rec-archive").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await runMcpTool("recorder", "manage_local_cache", { action: "inspect", verify: true, offline: true }, true);
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>(".btn-index-rec-archive").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const jid = btn.dataset.jobId;
+      if (!jid || !state.cfg) return;
+      const meta = state.recorderJobMeta[jid];
+      const jobObj = state.remoteRecorderJobs.find((x) => String(x.job_id ?? x.id ?? "") === jid);
+      const revId =
+        meta?.revision_id ??
+        (typeof jobObj?.revision_id === "string" && jobObj.revision_id ? jobObj.revision_id : state.dataInsp?.revision_id ?? null);
+      const market = meta?.market ?? state.dlMarket;
+      const symbol = meta?.symbol ?? state.dlSymbol;
+      const streams = meta?.streams?.length ? meta.streams : Array.from(state.dlStreams);
+      const exportScript = deriveArchiveExportScript(state.cfg.default_research_script);
+      try {
+        const task = await startArchiveIndexTask({
+          dataRoot: state.dataRoot,
+          revisionId: revId,
+          market,
+          symbol,
+          streams,
+          startUtcNs: meta?.start_utc_ns ?? null,
+          endUtcNs: meta?.end_utc_ns ?? null,
+          pythonBin: state.cfg.default_python_bin,
+          exportScript,
+          appendExisting: true,
+        });
+        setFeedback("ok", `已启动归档建索引任务 ${task.id}（${market.toUpperCase()} ${symbol}），完成后可点击“在行情中打开”。`);
+        ensureTaskPolling();
+        await pollTasksOnce();
+      } catch (err) {
+        setFeedback("err", `启动归档建索引失败：${String(err)}`);
+        renderPage();
+      }
     });
   });
 }
@@ -1710,6 +2123,7 @@ function mountChartsIfVisible(fitContent = false): void {
     });
     chartCtrl.updateData({
       trackMode: state.trackMode,
+      clockMode: state.clockMode,
       bars: state.klineData?.bars ?? [],
       quotes: state.quoteData?.points ?? [],
       l2Frames: state.l2Data?.frames ?? [],
@@ -1780,6 +2194,7 @@ function ensureAppShellMounted(): void {
   // Bind persistent topbar & nav listeners ONCE (never lost when page-root updates!)
   document.getElementById("btn-offline-toggle")?.addEventListener("click", () => {
     state.offline = !state.offline;
+    invalidateDownloadPreview();
     const btn = document.getElementById("btn-offline-toggle");
     if (btn) {
       btn.setAttribute("aria-pressed", String(state.offline));
@@ -2115,7 +2530,7 @@ function bindPageHandlers(): void {
     void runMcpTool("recorder", "query_orderbook", args);
   });
 
-  // FIXED Research freeze_dataset: explicit market mapping (blocks COIN_M/UNKNOWN), separates [start, end) and as_of_utc_ns!
+  // FIXED Research freeze_dataset: explicit market mapping, source_id=dataRoot, valid clock_policy, and strict half-open [start, end)!
   document.getElementById("btn-open-freeze-confirm")?.addEventListener("click", () => {
     state.freezeConfirmOpen = true;
     renderPage();
@@ -2148,13 +2563,14 @@ function bindPageHandlers(): void {
     const asOfBig = BigInt(asOfNs);
     const endExclusiveBig = asOfBig >= startBig ? asOfBig + 1n : startBig + 1n;
     const args: Record<string, unknown> = {
+      source_id: state.dataRoot,
       market: resMkt,
       symbols: [state.symbol],
-      streams: state.trackMode === "trade_klines" ? ["agg_trade"] : ["book_ticker", "diff_depth"],
-      clock_policy: state.clockMode === "strategy_visible" ? "recorder_receive_utc_ns" : "exchange_event_utc_ns",
+      streams: state.trackMode === "trade_klines" ? ["agg_trade", "book_ticker"] : ["book_ticker", "diff_depth"],
+      clock_policy: state.clockMode === "strategy_visible" ? "recorder_receive_utc_ns" : "exchange_event_diagnostic",
       start_utc_ns: startBig.toString(),
       end_utc_ns: endExclusiveBig.toString(),
-      as_of_utc_ns: asOfBig.toString(),
+      require_complete: true,
     };
     if (state.dataInsp?.revision_id) args.revision_id = state.dataInsp.revision_id;
     await runMcpTool("research", "freeze_dataset", args);
@@ -2312,6 +2728,9 @@ async function bootstrap(): Promise<void> {
   state.cfg = cfg;
   state.caps = caps;
   state.benchSuites = suites;
+  if (suites.length > 0) {
+    state.benchSelectedSuite = suites[0].id;
+  }
   state.dataRoot = cfg.default_data_root;
   state.workspaceRoot = cfg.default_workspace_root;
   if (caps.endpoints_catalog.length > 0) {

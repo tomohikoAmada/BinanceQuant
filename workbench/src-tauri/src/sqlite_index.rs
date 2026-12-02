@@ -39,7 +39,7 @@ fn acquire_index_write_lock(db_path: &Path) -> Arc<Mutex<()>> {
         .clone()
 }
 
-pub const INDEX_SCHEMA_VERSION: &str = "2";
+pub const INDEX_SCHEMA_VERSION: &str = "3";
 const ROLLUP_BUCKET_NS: i64 = 100_000_000; // 100ms
 const ROLLUP_THRESHOLD_ROWS: i64 = 12_000;
 
@@ -205,6 +205,7 @@ pub struct L2AsOfResponse {
     pub available_window_min_ns: Option<String>,
     pub available_window_max_ns: Option<String>,
     pub total_frames_for_symbol: usize,
+    pub missing_exchange_ts_count: usize,
     pub message: Option<String>,
 }
 
@@ -230,7 +231,7 @@ pub struct TradeKlinesResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct L2FrameRecord {
     pub ts_ns: String,
-    pub exch_ts_ns: String,
+    pub exch_ts_ns: Option<String>,
     pub update_id: String,
     pub best_bid: f64,
     pub best_ask: f64,
@@ -255,6 +256,7 @@ pub struct L2FramesResponse {
     pub t1_ns: String,
     pub visible_cutoff_ns: Option<String>,
     pub total_frames_in_window: usize,
+    pub missing_exchange_ts_count: usize,
     pub returned_frames: usize,
     pub query_ms: f64,
     pub warning: Option<String>,
@@ -324,10 +326,10 @@ pub struct IndexInventory {
 pub fn normalize_market(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     match lower.as_str() {
-        "um_perpetual" | "usdm" | "usd_m" | "usd-m" | "futures_usdm" | "um" | "futures" => {
+        "um_perpetual" | "usd_m_perpetual" | "usdm" | "usd_m" | "usd-m" | "futures_usdm" | "um" | "futures" => {
             "USD_M".to_string()
         }
-        "cm_perpetual" | "coinm" | "coin_m" | "coin-m" | "futures_coinm" | "cm" => {
+        "cm_perpetual" | "coin_m_perpetual" | "coinm" | "coin_m" | "coin-m" | "futures_coinm" | "cm" => {
             "COIN_M".to_string()
         }
         "spot" => "SPOT".to_string(),
@@ -406,7 +408,7 @@ pub fn init_index_db(db_path: &Path) -> Result<Connection, String> {
             market TEXT NOT NULL,
             symbol TEXT NOT NULL,
             ts_ns INTEGER NOT NULL,
-            exch_ts_ns INTEGER NOT NULL,
+            exch_ts_ns INTEGER,
             bid REAL NOT NULL,
             ask REAL NOT NULL,
             mid REAL NOT NULL,
@@ -432,7 +434,7 @@ pub fn init_index_db(db_path: &Path) -> Result<Connection, String> {
             market TEXT NOT NULL,
             symbol TEXT NOT NULL,
             ts_ns INTEGER NOT NULL,
-            exch_ts_ns INTEGER NOT NULL,
+            exch_ts_ns INTEGER,
             update_id INTEGER NOT NULL,
             best_bid REAL NOT NULL,
             best_ask REAL NOT NULL,
@@ -660,6 +662,7 @@ pub fn rebuild_quote_rollups(conn: &mut Connection) -> Result<(), String> {
         let sql = format!(
             "SELECT market, symbol, {ts_col}, bid, ask, mid, health, source
              FROM quote_events
+             WHERE {ts_col} IS NOT NULL
              ORDER BY market ASC, symbol ASC, {ts_col} ASC, rowid ASC"
         );
         struct RollupRow {
@@ -1041,10 +1044,10 @@ pub fn import_real_files_cancellable(
                                 continue;
                             }
                         };
-                        let exch_ts = idx_exch
+                        let exch_ts: Option<i64> = idx_exch
                             .and_then(|i| rec.get(i))
                             .and_then(|s| s.trim().parse::<i64>().ok())
-                            .unwrap_or(ts);
+                            .filter(|v| *v > 0);
                         let bid = match rec.get(i_bid).and_then(|s| s.trim().parse::<f64>().ok()) {
                             Some(v) if v.is_finite() => v,
                             _ => {
@@ -1180,12 +1183,21 @@ pub fn import_real_files_cancellable(
                                 continue;
                             }
                         };
-                        let exch_ts = parse_i64_val(
+                        let exch_ts: Option<i64> = parse_i64_val(
                             obj.get("event_time_utc_ns")
                                 .or_else(|| obj.get("ts_event_ns"))
-                                .or_else(|| obj.get("transaction_time_utc_ns")),
+                                .or_else(|| obj.get("transaction_time_utc_ns"))
+                                .or_else(|| obj.get("exchange_event_time_ns"))
+                                .or_else(|| obj.get("exchange_transaction_time_ns")),
                         )
-                        .unwrap_or(ts);
+                        .or_else(|| {
+                            parse_i64_val(
+                                obj.get("exchange_transaction_time_ms")
+                                    .or_else(|| obj.get("exchange_event_time_ms")),
+                            )
+                            .map(|ms| ms.saturating_mul(1_000_000))
+                        })
+                        .filter(|v| *v > 0);
                         let bids = parse_levels(obj.get("bids"));
                         let asks = parse_levels(obj.get("asks"));
                         if bids.is_empty() || asks.is_empty() {
@@ -1416,13 +1428,20 @@ pub fn import_real_files_cancellable(
                                 continue;
                             }
                         };
-                        let exch_ts = parse_i64_val(
+                        let exch_ts: Option<i64> = parse_i64_val(
                             obj.get("event_time_utc_ns")
+                                .or_else(|| obj.get("exchange_transaction_time_ns"))
                                 .or_else(|| obj.get("exchange_event_time_ns"))
                                 .or_else(|| obj.get("ts_event_ns")),
                         )
-                        .or_else(|| parse_i64_val(obj.get("exchange_event_time_ms")).map(|ms| ms.saturating_mul(1_000_000)))
-                        .unwrap_or(ts);
+                        .or_else(|| {
+                            parse_i64_val(
+                                obj.get("exchange_transaction_time_ms")
+                                    .or_else(|| obj.get("exchange_event_time_ms")),
+                            )
+                            .map(|ms| ms.saturating_mul(1_000_000))
+                        })
+                        .filter(|v| *v > 0);
                         let bid = match parse_f64_val(
                             obj.get("best_bid_price")
                                 .or_else(|| obj.get("best_bid"))
@@ -1946,6 +1965,7 @@ pub fn query_chart_window(
     let bounds_sql = format!(
         "SELECT MIN({ts_col}), MAX({ts_col}), COUNT(*) FROM quote_events
          WHERE market = ?1 AND symbol = ?2
+           AND {ts_col} IS NOT NULL
            AND (?3 IS NULL OR {ts_col} >= ?3)
            AND (?4 IS NULL OR {ts_col} < ?4)"
     );
@@ -1995,7 +2015,7 @@ pub fn query_chart_window(
         }
         let raw_sql = format!(
             "SELECT {ts_col}, bid, ask, mid, health, source FROM quote_events
-             WHERE market = ?1 AND symbol = ?2 AND {ts_col} >= ?3 AND {ts_col} < ?4
+             WHERE market = ?1 AND symbol = ?2 AND {ts_col} IS NOT NULL AND {ts_col} >= ?3 AND {ts_col} < ?4
              ORDER BY {ts_col} ASC, rowid ASC"
         );
         let mut stmt = conn
@@ -2482,6 +2502,7 @@ pub fn query_l2_frames(
                 t1_ns: "0".to_string(),
                 visible_cutoff_ns: visible_cutoff_ns.map(|v| v.to_string()),
                 total_frames_in_window: 0,
+                missing_exchange_ts_count: 0,
                 returned_frames: 0,
                 query_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 warning: None,
@@ -2498,6 +2519,7 @@ pub fn query_l2_frames(
                 t1_ns: "0".to_string(),
                 visible_cutoff_ns: visible_cutoff_ns.map(|v| v.to_string()),
                 total_frames_in_window: 0,
+                missing_exchange_ts_count: 0,
                 returned_frames: 0,
                 query_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 warning: Some(msg),
@@ -2511,9 +2533,18 @@ pub fn query_l2_frames(
     let ts_col = clock_mode.ts_column();
     let eff_end = effective_upper_exclusive(end_ns, visible_cutoff_ns);
 
+    let missing_exch_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orderbook_frames WHERE market = ?1 AND symbol = ?2 AND exch_ts_ns IS NULL",
+            params![norm_mkt, norm_sym],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
     let count_sql = format!(
         "SELECT MIN({ts_col}), MAX({ts_col}), COUNT(*) FROM orderbook_frames
          WHERE market = ?1 AND symbol = ?2
+           AND {ts_col} IS NOT NULL
            AND (?3 IS NULL OR {ts_col} >= ?3)
            AND (?4 IS NULL OR {ts_col} < ?4)"
     );
@@ -2528,6 +2559,7 @@ pub fn query_l2_frames(
                 bids_json, asks_json, health, source, source_chunk_id
          FROM orderbook_frames
          WHERE market = ?1 AND symbol = ?2
+           AND {ts_col} IS NOT NULL
            AND (?3 IS NULL OR {ts_col} >= ?3)
            AND (?4 IS NULL OR {ts_col} < ?4)
          ORDER BY {ts_col} ASC, update_id ASC
@@ -2542,7 +2574,7 @@ pub fn query_l2_frames(
             let asks: Vec<[f64; 2]> = serde_json::from_str(&asks_str).unwrap_or_default();
             Ok(L2FrameRecord {
                 ts_ns: r.get::<_, i64>(0)?.to_string(),
-                exch_ts_ns: r.get::<_, i64>(1)?.to_string(),
+                exch_ts_ns: r.get::<_, Option<i64>>(1)?.map(|v| v.to_string()),
                 update_id: r.get::<_, i64>(2)?.to_string(),
                 best_bid: r.get(3)?,
                 best_ask: r.get(4)?,
@@ -2564,6 +2596,14 @@ pub fn query_l2_frames(
         frames.push(item.map_err(|e| format!("read l2 frame: {e}"))?);
     }
 
+    let warn = if matches!(clock_mode, ClockMode::ExchangeDiagnostic) && missing_exch_count > 0 {
+        Some(format!(
+            "交易所诊断时钟：共有 {missing_exch_count} 帧盘口缺少原始交易所时间戳（已留空且不以接收时间替代）。"
+        ))
+    } else {
+        None
+    };
+
     Ok(L2FramesResponse {
         status: if frames.is_empty() {
             "EMPTY".to_string()
@@ -2577,9 +2617,10 @@ pub fn query_l2_frames(
         t1_ns: max_ts.unwrap_or(0).to_string(),
         visible_cutoff_ns: visible_cutoff_ns.map(|v| v.to_string()),
         total_frames_in_window: total_frames as usize,
+        missing_exchange_ts_count: missing_exch_count as usize,
         returned_frames: frames.len(),
         query_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        warning: None,
+        warning: warn,
         frames,
     })
 }
@@ -2674,15 +2715,31 @@ pub fn query_l2_as_of(
             available_window_min_ns: None,
             available_window_max_ns: None,
             total_frames_for_symbol: 0,
+            missing_exchange_ts_count: 0,
             message: Some("索引为空，尚无已导入盘口帧。".to_string()),
         });
     }
     let conn = Connection::open(db_path).map_err(|e| format!("open sqlite index: {e}"))?;
     let ts_col = clock_mode.ts_column();
+    let total_all_frames: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orderbook_frames WHERE market = ?1 AND symbol = ?2",
+            params![norm_mkt, norm_sym],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let missing_exch_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orderbook_frames WHERE market = ?1 AND symbol = ?2 AND exch_ts_ns IS NULL",
+            params![norm_mkt, norm_sym],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
     let (min_ts, max_ts, total_frames): (Option<i64>, Option<i64>, i64) = conn
         .query_row(
             &format!(
-                "SELECT MIN({ts_col}), MAX({ts_col}), COUNT(*) FROM orderbook_frames WHERE market = ?1 AND symbol = ?2"
+                "SELECT MIN({ts_col}), MAX({ts_col}), COUNT(*) FROM orderbook_frames
+                 WHERE market = ?1 AND symbol = ?2 AND {ts_col} IS NOT NULL"
             ),
             params![norm_mkt, norm_sym],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -2690,8 +2747,9 @@ pub fn query_l2_as_of(
         .map_err(|e| format!("l2 bounds: {e}"))?;
 
     if total_frames == 0 {
+        let is_missing_exch = matches!(clock_mode, ClockMode::ExchangeDiagnostic) && total_all_frames > 0;
         return Ok(L2AsOfResponse {
-            status: "NO_ORDERBOOK".to_string(),
+            status: if is_missing_exch { "MISSING_EXCHANGE_TIME" } else { "NO_ORDERBOOK" }.to_string(),
             clock_mode: clock_mode.as_str().to_string(),
             market: norm_mkt,
             symbol: norm_sym,
@@ -2702,8 +2760,13 @@ pub fn query_l2_as_of(
             frame: None,
             available_window_min_ns: None,
             available_window_max_ns: None,
-            total_frames_for_symbol: 0,
-            message: Some("当前标的尚未导入盘口帧。".to_string()),
+            total_frames_for_symbol: total_all_frames as usize,
+            missing_exchange_ts_count: missing_exch_count as usize,
+            message: Some(if is_missing_exch {
+                format!("当前标的共 {total_all_frames} 帧盘口全部缺少原始交易所时间戳（已留空，请切换“策略可见时间”查看）。")
+            } else {
+                "当前标的尚未导入盘口帧。".to_string()
+            }),
         });
     }
 
@@ -2711,7 +2774,7 @@ pub fn query_l2_as_of(
         "SELECT ts_ns, exch_ts_ns, update_id, best_bid, best_ask, mid, spread, imb5, imb10,
                 bids_json, asks_json, health, source, source_chunk_id
          FROM orderbook_frames
-         WHERE market = ?1 AND symbol = ?2 AND {ts_col} <= ?3
+         WHERE market = ?1 AND symbol = ?2 AND {ts_col} IS NOT NULL AND {ts_col} <= ?3
          ORDER BY {ts_col} DESC, update_id DESC
          LIMIT 1"
     );
@@ -2721,7 +2784,7 @@ pub fn query_l2_as_of(
             let asks_str: String = r.get(10)?;
             Ok(L2FrameRecord {
                 ts_ns: r.get::<_, i64>(0)?.to_string(),
-                exch_ts_ns: r.get::<_, i64>(1)?.to_string(),
+                exch_ts_ns: r.get::<_, Option<i64>>(1)?.map(|v| v.to_string()),
                 update_id: r.get::<_, i64>(2)?.to_string(),
                 best_bid: r.get(3)?,
                 best_ask: r.get(4)?,
@@ -2753,12 +2816,17 @@ pub fn query_l2_as_of(
             available_window_min_ns: min_ts.map(|v| v.to_string()),
             available_window_max_ns: max_ts.map(|v| v.to_string()),
             total_frames_for_symbol: total_frames as usize,
+            missing_exchange_ts_count: missing_exch_count as usize,
             message: Some("当前游标早于首帧盘口到达时刻，盘口为空。".to_string()),
         }),
         Some(f) => {
             let f_ts = match clock_mode {
                 ClockMode::StrategyVisible => f.ts_ns.parse::<i64>().unwrap_or(0),
-                ClockMode::ExchangeDiagnostic => f.exch_ts_ns.parse::<i64>().unwrap_or(0),
+                ClockMode::ExchangeDiagnostic => f
+                    .exch_ts_ns
+                    .as_deref()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0),
             };
             let age = cursor_ts_ns.saturating_sub(f_ts);
             let stale = age > max_age_ns || f.health == 0;
@@ -2792,13 +2860,14 @@ pub fn query_l2_as_of(
                 available_window_min_ns: min_ts.map(|v| v.to_string()),
                 available_window_max_ns: max_ts.map(|v| v.to_string()),
                 total_frames_for_symbol: total_frames as usize,
+                missing_exchange_ts_count: missing_exch_count as usize,
                 message: msg,
             })
         }
     }
 }
 
-/// Cursor-paginated L2 frames query (supports > 2,000 frames cleanly via `offset`).
+/// Cursor-paginated L2 frames query (supports > 2,000 / > 5,000 frames cleanly via `offset` & `limit`).
 #[allow(clippy::too_many_arguments)]
 pub fn query_l2_frames_paginated(
     db_path: &Path,
@@ -2822,11 +2891,19 @@ pub fn query_l2_frames_paginated(
     let conn = Connection::open(db_path).map_err(|e| format!("open sqlite index: {e}"))?;
     let ts_col = clock_mode.ts_column();
     let eff_end = effective_upper_exclusive(end_ns, visible_cutoff_ns);
+    let missing_exch_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orderbook_frames WHERE market = ?1 AND symbol = ?2 AND exch_ts_ns IS NULL",
+            params![norm_mkt, norm_sym],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
     let (min_ts, max_ts, total_frames): (Option<i64>, Option<i64>, i64) = conn
         .query_row(
             &format!(
                 "SELECT MIN({ts_col}), MAX({ts_col}), COUNT(*) FROM orderbook_frames
                  WHERE market = ?1 AND symbol = ?2
+                   AND {ts_col} IS NOT NULL
                    AND (?3 IS NULL OR {ts_col} >= ?3)
                    AND (?4 IS NULL OR {ts_col} < ?4)"
             ),
@@ -2840,6 +2917,7 @@ pub fn query_l2_frames_paginated(
                 bids_json, asks_json, health, source, source_chunk_id
          FROM orderbook_frames
          WHERE market = ?1 AND symbol = ?2
+           AND {ts_col} IS NOT NULL
            AND (?3 IS NULL OR {ts_col} >= ?3)
            AND (?4 IS NULL OR {ts_col} < ?4)
          ORDER BY {ts_col} ASC, update_id ASC
@@ -2852,7 +2930,7 @@ pub fn query_l2_frames_paginated(
             let asks_str: String = r.get(10)?;
             Ok(L2FrameRecord {
                 ts_ns: r.get::<_, i64>(0)?.to_string(),
-                exch_ts_ns: r.get::<_, i64>(1)?.to_string(),
+                exch_ts_ns: r.get::<_, Option<i64>>(1)?.map(|v| v.to_string()),
                 update_id: r.get::<_, i64>(2)?.to_string(),
                 best_bid: r.get(3)?,
                 best_ask: r.get(4)?,
@@ -2872,6 +2950,13 @@ pub fn query_l2_frames_paginated(
     for item in rows {
         frames.push(item.map_err(|e| format!("read l2 paginated: {e}"))?);
     }
+    let warn = if matches!(clock_mode, ClockMode::ExchangeDiagnostic) && missing_exch_count > 0 {
+        Some(format!(
+            "交易所诊断时钟：共有 {missing_exch_count} 帧盘口缺少原始交易所时间戳（已留空且不以接收时间替代）。"
+        ))
+    } else {
+        None
+    };
     Ok(L2FramesResponse {
         status: if frames.is_empty() { "EMPTY".to_string() } else { "OK".to_string() },
         clock_mode: clock_mode.as_str().to_string(),
@@ -2881,9 +2966,10 @@ pub fn query_l2_frames_paginated(
         t1_ns: max_ts.unwrap_or(0).to_string(),
         visible_cutoff_ns: visible_cutoff_ns.map(|v| v.to_string()),
         total_frames_in_window: total_frames as usize,
+        missing_exchange_ts_count: missing_exch_count as usize,
         returned_frames: frames.len(),
         query_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        warning: None,
+        warning: warn,
         frames,
     })
 }

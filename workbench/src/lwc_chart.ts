@@ -263,6 +263,7 @@ export class WorkbenchChartController {
 
   public updateData(params: {
     trackMode: ReplayTrackMode;
+    clockMode?: "strategy_visible" | "exchange_diagnostic";
     bars: TradeKlineBar[];
     quotes: ReplayBarPoint[];
     l2Frames: L2FrameRecord[];
@@ -323,8 +324,11 @@ export class WorkbenchChartController {
       // Quote mid or L2 mid line (strictly zero trade volume!)
       const dedupLine = new Map<number, LineData<UTCTimestamp>>();
       if (params.trackMode === "l2_orderbook" && params.l2Frames.length) {
+        const useExch = params.clockMode === "exchange_diagnostic";
         for (const f of params.l2Frames) {
-          const sec = nsToUtcSec(f.ts_ns);
+          const tsStr = useExch ? f.exch_ts_ns : f.ts_ns;
+          if (!tsStr) continue;
+          const sec = nsToUtcSec(tsStr);
           dedupLine.set(sec, { time: sec, value: f.mid });
         }
       } else {

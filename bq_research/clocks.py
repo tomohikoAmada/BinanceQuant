@@ -13,6 +13,25 @@ from bq_feed.events import (
 
 DEFAULT_VISION_DELAY_NS = 50_000_000  # 50 ms scenario-20261130-v1 baseline proxy
 
+VALID_CLOCK_POLICIES = frozenset(
+    {
+        "recorder_receive_utc_ns",
+        "strategy_visible",
+        "vision_trade_proxy",
+        "exchange_event_diagnostic",
+    }
+)
+
+
+def validate_clock_policy(clock_policy: str | None) -> str:
+    """Strictly validate clock_policy enum; reject unknown clock names instead of silently falling back."""
+    policy = str(clock_policy or "recorder_receive_utc_ns").strip()
+    if policy not in VALID_CLOCK_POLICIES:
+        raise ValueError(
+            f"Unsupported clock_policy {clock_policy!r}; expected one of {sorted(VALID_CLOCK_POLICIES)}"
+        )
+    return policy
+
 
 @dataclass(frozen=True, slots=True)
 class ResolvedEventClock:
@@ -63,7 +82,7 @@ def resolve_event_clock(
         else exchange_ts_ns + vision_delay_ns.
       - `exchange_event_diagnostic`: prefers exchange_ts_ns, falling back to receive_time_utc_ns.
     """
-    policy = str(clock_policy or "recorder_receive_utc_ns")
+    policy = validate_clock_policy(clock_policy)
     if isinstance(ev, StreamHealthEvent):
         obs = _positive_int(ev.observed_time_utc_ns)
         return ResolvedEventClock(
@@ -141,21 +160,13 @@ def resolve_event_clock(
                 clock_quality="exchange_diagnostic",
                 clock_policy=policy,
             )
-        if recv_ns is not None:
-            return ResolvedEventClock(
-                visible_ns=recv_ns,
-                exchange_ts_ns=None,
-                receive_ns=recv_ns,
-                first_observed_ns=recv_ns,
-                clock_quality="recorded_receive_fallback",
-                clock_policy=policy,
-            )
+        # Do NOT fabricate an exchange timestamp from receive_time_utc_ns; expose missing exchange time explicitly!
         return ResolvedEventClock(
             visible_ns=None,
             exchange_ts_ns=None,
-            receive_ns=None,
-            first_observed_ns=None,
-            clock_quality="unknown",
+            receive_ns=recv_ns,
+            first_observed_ns=recv_ns,
+            clock_quality="missing_exchange_time",
             clock_policy=policy,
         )
 
@@ -191,7 +202,9 @@ def event_visible_ns(
 
 __all__ = [
     "DEFAULT_VISION_DELAY_NS",
+    "VALID_CLOCK_POLICIES",
     "ResolvedEventClock",
     "event_visible_ns",
     "resolve_event_clock",
+    "validate_clock_policy",
 ]

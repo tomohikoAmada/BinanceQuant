@@ -20,7 +20,7 @@ from bq_feed.events import (
     event_to_dict,
 )
 
-from .clocks import resolve_event_clock
+from .clocks import resolve_event_clock, validate_clock_policy
 from .store import ResearchWorkspaceStore, atomic_write_bytes, atomic_write_json, canonical_digest
 
 
@@ -30,15 +30,23 @@ class DatasetIntegrityError(ValueError):
 
 def _resolve_source_path(store: ResearchWorkspaceStore, source_id: str | None) -> Path:
     if not source_id:
-        return store.data_root
-    p = Path(source_id)
-    if p.is_absolute():
-        return p
-    if (store.data_root / source_id).exists():
-        return (store.data_root / source_id).resolve()
-    if (store.workspace_root / source_id).exists():
-        return (store.workspace_root / source_id).resolve()
-    return (store.data_root / source_id).resolve()
+        base = store.data_root
+    else:
+        p = Path(source_id)
+        if p.is_absolute():
+            base = p
+        elif (store.data_root / source_id).exists():
+            base = (store.data_root / source_id).resolve()
+        elif (store.workspace_root / source_id).exists():
+            base = (store.workspace_root / source_id).resolve()
+        else:
+            base = (store.data_root / source_id).resolve()
+    # Support BOTH Go download root (~/binance-mcp-data) and its recorder/ subdir transparently!
+    if base.is_dir() and not (base / "latest.json").is_file() and not (base / "manifests").is_dir():
+        rec_sub = base / "recorder"
+        if (rec_sub / "latest.json").is_file():
+            return rec_sub
+    return base
 
 
 def _detect_source_kind(path: Path) -> str:
@@ -276,6 +284,7 @@ def freeze_dataset(
     require_complete: bool = False,
 ) -> dict[str, Any]:
     """Pin an immutable dataset version with SHA verification, clock domain, and quality intervals."""
+    clock_policy = validate_clock_policy(clock_policy)
     mkt = Market(market)
     sym_set = {str(s) for s in symbols} if symbols else None
     strm_set = {str(s) for s in streams} if streams else None
@@ -286,7 +295,10 @@ def freeze_dataset(
     source_kind = "inline_events"
     resolved_revision = revision_id or "inline-v1"
     missing_chunks = 0
+    cache_missing_chunks_total = 0
+    window_coverage: dict[str, Any] = {}
     strict_clock = not str(dependency_policy).startswith("exploratory")
+    use_exchange_clock = clock_policy == "exchange_event_diagnostic"
     filter_counters: dict[str, int] = {"excluded_unknown_clock": 0, "excluded_out_of_window": 0}
     clock_quality_counts: dict[str, int] = {}
 
@@ -344,7 +356,12 @@ def freeze_dataset(
                 "next_action": "Provide valid source_id, events, or vision_rows",
             }
         if source_kind in ("go_recorder_cache", "mcp_export"):
-            from bq_nautilus.recorder import RecorderArtifactError, inspect_recorder_cache, load_mcp_export_chunks
+            from bq_nautilus.recorder import (
+                RecorderArtifactError,
+                RecorderCoverageError,
+                inspect_recorder_cache,
+                load_mcp_export_chunks,
+            )
 
             try:
                 inv = inspect_recorder_cache(src_path, verify_manifest_sha=True)
@@ -363,16 +380,40 @@ def freeze_dataset(
                     "next_action": "Pass matching revision_id or update cache revision",
                 }
             resolved_revision = str(inv["revision_id"] or resolved_revision)
-            refs = load_mcp_export_chunks(
-                src_path,
-                market_filter={mkt},
-                symbol_filter=sym_set,
-                stream_filter=strm_set,
-                min_utc_ns=query_start,
-                max_utc_ns=end_utc_ns,
-                allow_partial_cache=not require_complete,
+            try:
+                refs = load_mcp_export_chunks(
+                    src_path,
+                    market_filter={mkt},
+                    symbol_filter=sym_set,
+                    stream_filter=strm_set,
+                    min_utc_ns=query_start,
+                    max_utc_ns=end_utc_ns,
+                    allow_partial_cache=not require_complete,
+                    use_exchange_time=use_exchange_clock,
+                    verify_index_sha=True,
+                    coverage_out=window_coverage,
+                )
+            except RecorderCoverageError as exc:
+                return {
+                    "status": "BLOCKED",
+                    "code": "INSUFFICIENT_COVERAGE",
+                    "revision_id": resolved_revision,
+                    "reason": str(exc),
+                    "coverage": exc.coverage,
+                    "next_action": "Sync/prefetch missing partition indexes and in-window raw chunks via manage_local_cache, or explicitly set require_complete=false for exploratory partial freeze",
+                }
+            except RecorderArtifactError as exc:
+                return {
+                    "status": "BLOCKED",
+                    "code": "INDEX_INTEGRITY_FAILED",
+                    "revision_id": resolved_revision,
+                    "reason": str(exc),
+                    "next_action": "Re-fetch corrupted partition index via Recorder MCP",
+                }
+            cache_missing_chunks_total = int(inv["missing_chunk_count"])
+            missing_chunks = len(window_coverage.get("missing_in_window_chunks", [])) + len(
+                window_coverage.get("missing_partition_indexes", [])
             )
-            missing_chunks = int(inv["missing_chunk_count"])
         elif source_kind == "raw_partition":
             from bq_nautilus.recorder import load_partition_chunks
 
@@ -423,6 +464,7 @@ def freeze_dataset(
                     min_utc_ns=query_start,
                     max_utc_ns=end_utc_ns,
                     verify_hashes=True,
+                    filter_by_receive_time=not use_exchange_clock,
                 )
             except RecorderArtifactError as exc:
                 return {
@@ -523,6 +565,13 @@ def freeze_dataset(
         "excluded_out_of_window_count": int(filter_counters["excluded_out_of_window"]),
         "chunk_count": len(chunk_meta),
         "missing_chunks": missing_chunks,
+        "cache_missing_chunks_total": cache_missing_chunks_total,
+        "partial_coverage": bool(
+            window_coverage.get("missing_partition_indexes")
+            or window_coverage.get("missing_in_window_chunks")
+            or window_coverage.get("pending_in_window_chunks")
+        ),
+        "window_coverage": window_coverage or None,
         "event_count": len(frozen_events),
         "gap_intervals": gap_intervals,
         "chunks": chunk_meta,
@@ -571,6 +620,10 @@ def freeze_dataset(
         "observed_symbols": observed_symbols,
         "observed_streams": observed_streams,
         "event_count": len(frozen_events),
+        "chunk_count": len(chunk_meta),
+        "missing_chunks": missing_chunks,
+        "partial_coverage": manifest["partial_coverage"],
+        "window_coverage": window_coverage or None,
         "gap_intervals_count": len(gap_intervals),
         "excluded_unknown_clock_count": int(filter_counters["excluded_unknown_clock"]),
         "excluded_out_of_window_count": int(filter_counters["excluded_out_of_window"]),
