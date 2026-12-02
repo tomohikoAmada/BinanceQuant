@@ -30,15 +30,24 @@ from bq_feed.events import (
     Stream,
     StreamHealthEvent,
 )
-from .custom_data import (
-    BMD_LIQUIDATION_DATATYPE,
-    BMD_REFERENCE_DATATYPE,
-    BMD_STREAM_QUALITY_DATATYPE,
-    BmdLiquidationData,
-    BmdReferenceData,
-    BmdStreamQualityData,
-    wrap_custom_data,
-)
+try:
+    from .custom_data import (
+        BMD_LIQUIDATION_DATATYPE,
+        BMD_REFERENCE_DATATYPE,
+        BMD_STREAM_QUALITY_DATATYPE,
+        BmdLiquidationData,
+        BmdReferenceData,
+        BmdStreamQualityData,
+        wrap_custom_data,
+    )
+except ModuleNotFoundError:  # pragma: no cover - pure-Python environments without nautilus_trader
+    BMD_LIQUIDATION_DATATYPE = None  # type: ignore[assignment]
+    BMD_REFERENCE_DATATYPE = None  # type: ignore[assignment]
+    BMD_STREAM_QUALITY_DATATYPE = None  # type: ignore[assignment]
+    BmdLiquidationData = None  # type: ignore[assignment,misc]
+    BmdReferenceData = None  # type: ignore[assignment,misc]
+    BmdStreamQualityData = None  # type: ignore[assignment,misc]
+    wrap_custom_data = None  # type: ignore[assignment]
 from bq_feed.replay import (
     _MARKET_ALIASES,
     _MARKET_TO_RECORDER_CANDIDATES,

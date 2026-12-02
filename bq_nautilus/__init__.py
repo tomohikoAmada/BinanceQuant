@@ -1,112 +1,12 @@
 """NautilusTrader 2.0.0rc9 thin BMD/Vision adapter and Spot F1 backtest/sandbox validation."""
 
-from .custom_data import (
-    BMD_FACTOR_QUOTE_DATATYPE,
-    BMD_FACTOR_QUOTE_TYPE_NAME,
-    BMD_LIQUIDATION_DATATYPE,
-    BMD_LIQUIDATION_TYPE_NAME,
-    BMD_REFERENCE_DATATYPE,
-    BMD_REFERENCE_TYPE_NAME,
-    BMD_STREAM_QUALITY_DATATYPE,
-    BMD_STREAM_QUALITY_TYPE_NAME,
-    BmdFactorQuoteData,
-    BmdLiquidationData,
-    BmdReferenceData,
-    BmdStreamQualityData,
-    wrap_custom_data,
-)
-from .instruments import (
-    BINANCE_SPOT_EXCHANGE_INFO_URL,
-    BINANCE_USDM_DEMO_EXCHANGE_INFO_URL,
-    BINANCE_USDM_LIVE_EXCHANGE_INFO_URL,
-    SUPPORTED_BMD_SYMBOLS,
-    BmdInstrumentSpec,
-    LeverageBracketTier,
-    UnknownInstrumentSpecError,
-    bracket_tiers_from_binance_json,
-    compute_tiered_maintenance_margin,
-    fetch_binance_exchange_info_specs,
-    latest_instrument_spec_as_of,
-    spec_from_exchange_info_entry,
-    spec_from_reference_event,
-)
-from .usdm_accounting import (
-    BinanceTieredMarginModel,
-    FeeRecord,
-    FundingLedgerEntry,
-    FundingPrediction,
-    IsolatedUsdmLedger,
-    LiquidationTriggerResult,
-    UsdmOrderPlan,
-    compute_isolated_liquidation_price,
-    plan_usdm_isolated_order,
-)
-from .usdm_runner import (
-    SignedUsdmRestClient,
-    UsdmPerpAuditStrategy,
-    UsdmPerpAuditStrategyConfig,
-    build_binance_usdm_demo_configs,
-    redact_sensitive,
-    run_usdm_backtest,
-)
-from .live import BmdDataClient, BmdDataClientFactory, BmdGatewayConfig
-from .mnt4_recovery import (
-    FaultInjectingSpotExchange,
-    audit_credential_and_host_boundary,
-    reconcile_with_transient_guard,
-    run_spot_fault_recovery_suite,
-)
-from .mnt4_risk import (
-    LedgerIdentityMismatchError,
-    Mnt4RiskConfig,
-    PersistentUtcRiskStateStore,
-    RiskDecision,
-    RiskGuardedStrategyMixin,
-    SingleInstanceLockError,
-    SingleKeyedProcessLock,
-    SynchronousRiskGate,
-)
-from .mnt4_sandbox import (
-    HourlySanitizedWriter,
-    SandboxHourlyAuditStrategy,
-    SandboxHourlyAuditStrategyConfig,
-    replay_sealed_hour,
-    replay_sealed_run,
-    run_sandbox_session,
-)
-from .mnt4_simulation import (
-    ThreeStageLatencyProfile,
-    build_l2_snapshot_and_updates,
-    run_mnt4_market_simulation_suite,
-)
-from .ml_bridge import (
-    CausalCutoffError,
-    CausalFeatureBridge,
-    CausalMlStrategy,
-    CausalMlStrategyConfig,
-    CausalTrainingSample,
-    InstrumentIdentityError,
-    train_causal_nautilus_bundle,
-)
-from .patterns import (
-    MAKER_QUEUE_BOUNDARY_NOTICE,
-    AllowlistViolationError,
-    CrossAssetFactorStrategy,
-    CrossAssetFactorStrategyConfig,
-    L2MicrostructureStrategy,
-    L2MicrostructureStrategyConfig,
-    MakerLimitPostOnlyStrategy,
-    MakerLimitPostOnlyStrategyConfig,
-    MultiTimescaleHybridStrategy,
-    MultiTimescaleHybridStrategyConfig,
-    TradingAllowlistGuard,
-)
 from .recorder import (
     AggTradeDeduplicator,
     L2SequenceBridge,
     NautilusConversionSummary,
     RawEnvelopeRecord,
     RecorderArtifactError,
+    RecorderCoverageError,
     VerifiedChunkRef,
     bmd_agg_trade_to_trade_tick,
     bmd_book_ticker_to_quote_tick,
@@ -124,30 +24,136 @@ from .recorder import (
     resolve_event_ts_ns,
     verify_sealed_zstd_artifact,
 )
-from .spot_runner import (
-    BtcSpotBboStrategy,
-    BtcSpotBboStrategyConfig,
-    SpotWindowReconcileResult,
-    hand_verify_spot_ledger,
-    reconcile_spot_window,
-    run_spot_backtest,
-    run_spot_sandbox_live,
-    verify_spot_causality_and_delay,
-)
-from .vision import (
-    SPOT_AGG_TRADE_HEADER,
-    USDM_AGG_TRADE_HEADER,
-    USDM_METRICS_HEADER,
-    VISION_COVERAGE_REGISTRY,
-    VisionCoverageEntry,
-    expected_vision_timestamp_unit,
-    normalize_vision_epoch,
-    parse_strict_bool,
-    parse_vision_agg_trade_csv,
-    parse_vision_agg_trade_dict,
-    parse_vision_book_ticker_dict,
-    vision_agg_trade_to_nautilus,
-)
+
+try:
+    from .custom_data import (
+        BMD_FACTOR_QUOTE_DATATYPE,
+        BMD_FACTOR_QUOTE_TYPE_NAME,
+        BMD_LIQUIDATION_DATATYPE,
+        BMD_LIQUIDATION_TYPE_NAME,
+        BMD_REFERENCE_DATATYPE,
+        BMD_REFERENCE_TYPE_NAME,
+        BMD_STREAM_QUALITY_DATATYPE,
+        BMD_STREAM_QUALITY_TYPE_NAME,
+        BmdFactorQuoteData,
+        BmdLiquidationData,
+        BmdReferenceData,
+        BmdStreamQualityData,
+        wrap_custom_data,
+    )
+    from .instruments import (
+        BINANCE_SPOT_EXCHANGE_INFO_URL,
+        BINANCE_USDM_DEMO_EXCHANGE_INFO_URL,
+        BINANCE_USDM_LIVE_EXCHANGE_INFO_URL,
+        SUPPORTED_BMD_SYMBOLS,
+        BmdInstrumentSpec,
+        LeverageBracketTier,
+        UnknownInstrumentSpecError,
+        bracket_tiers_from_binance_json,
+        compute_tiered_maintenance_margin,
+        fetch_binance_exchange_info_specs,
+        latest_instrument_spec_as_of,
+        spec_from_exchange_info_entry,
+        spec_from_reference_event,
+    )
+    from .usdm_accounting import (
+        BinanceTieredMarginModel,
+        FeeRecord,
+        FundingLedgerEntry,
+        FundingPrediction,
+        IsolatedUsdmLedger,
+        LiquidationTriggerResult,
+        UsdmOrderPlan,
+        compute_isolated_liquidation_price,
+        plan_usdm_isolated_order,
+    )
+    from .usdm_runner import (
+        SignedUsdmRestClient,
+        UsdmPerpAuditStrategy,
+        UsdmPerpAuditStrategyConfig,
+        build_binance_usdm_demo_configs,
+        redact_sensitive,
+        run_usdm_backtest,
+    )
+    from .live import BmdDataClient, BmdDataClientFactory, BmdGatewayConfig
+    from .mnt4_recovery import (
+        FaultInjectingSpotExchange,
+        audit_credential_and_host_boundary,
+        reconcile_with_transient_guard,
+        run_spot_fault_recovery_suite,
+    )
+    from .mnt4_risk import (
+        LedgerIdentityMismatchError,
+        Mnt4RiskConfig,
+        PersistentUtcRiskStateStore,
+        RiskDecision,
+        RiskGuardedStrategyMixin,
+        SingleInstanceLockError,
+        SingleKeyedProcessLock,
+        SynchronousRiskGate,
+    )
+    from .mnt4_sandbox import (
+        HourlySanitizedWriter,
+        SandboxHourlyAuditStrategy,
+        SandboxHourlyAuditStrategyConfig,
+        replay_sealed_hour,
+        replay_sealed_run,
+        run_sandbox_session,
+    )
+    from .mnt4_simulation import (
+        ThreeStageLatencyProfile,
+        build_l2_snapshot_and_updates,
+        run_mnt4_market_simulation_suite,
+    )
+    from .ml_bridge import (
+        CausalCutoffError,
+        CausalFeatureBridge,
+        CausalMlStrategy,
+        CausalMlStrategyConfig,
+        CausalTrainingSample,
+        InstrumentIdentityError,
+        train_causal_nautilus_bundle,
+    )
+    from .patterns import (
+        MAKER_QUEUE_BOUNDARY_NOTICE,
+        AllowlistViolationError,
+        CrossAssetFactorStrategy,
+        CrossAssetFactorStrategyConfig,
+        L2MicrostructureStrategy,
+        L2MicrostructureStrategyConfig,
+        MakerLimitPostOnlyStrategy,
+        MakerLimitPostOnlyStrategyConfig,
+        MultiTimescaleHybridStrategy,
+        MultiTimescaleHybridStrategyConfig,
+        TradingAllowlistGuard,
+    )
+    from .spot_runner import (
+        BtcSpotBboStrategy,
+        BtcSpotBboStrategyConfig,
+        SpotWindowReconcileResult,
+        hand_verify_spot_ledger,
+        reconcile_spot_window,
+        run_spot_backtest,
+        run_spot_sandbox_live,
+        verify_spot_causality_and_delay,
+    )
+    from .vision import (
+        SPOT_AGG_TRADE_HEADER,
+        USDM_AGG_TRADE_HEADER,
+        USDM_METRICS_HEADER,
+        VISION_COVERAGE_REGISTRY,
+        VisionCoverageEntry,
+        expected_vision_timestamp_unit,
+        normalize_vision_epoch,
+        parse_strict_bool,
+        parse_vision_agg_trade_csv,
+        parse_vision_agg_trade_dict,
+        parse_vision_book_ticker_dict,
+        vision_agg_trade_to_nautilus,
+    )
+except ModuleNotFoundError as _exc:
+    if (_exc.name or "").split(".")[0] != "nautilus_trader":
+        raise
 
 __all__ = [
     "AggTradeDeduplicator",

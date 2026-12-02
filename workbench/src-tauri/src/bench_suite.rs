@@ -272,7 +272,8 @@ fn populate_isolated_synthetic_quotes(
     let t0 = Instant::now();
     let mut conn = init_index_db(db_path)?;
     conn.execute_batch(
-        "PRAGMA synchronous = OFF; PRAGMA cache_size = -65536;
+        "PRAGMA journal_mode = MEMORY; PRAGMA locking_mode = EXCLUSIVE; PRAGMA synchronous = OFF; PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;
+         DROP INDEX IF EXISTS uq_quote_idempotent;
          DROP INDEX IF EXISTS idx_quote_mkt_sym_ts;
          DROP INDEX IF EXISTS idx_quote_mkt_sym_exch;
          DROP INDEX IF EXISTS idx_qrollup_mkt_sym_clk_bkt;",
@@ -405,8 +406,9 @@ fn populate_isolated_synthetic_quotes(
     tx.commit().map_err(|e| format!("commit bench tx: {e}"))?;
 
     conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_quote_mkt_sym_ts ON quote_events (market, symbol, ts_ns);
-         CREATE INDEX IF NOT EXISTS idx_qrollup_mkt_sym_clk_bkt ON quote_rollup_100ms (market, symbol, clock_mode, bucket_ns);",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_quote_idempotent ON quote_events (market, symbol, ts_ns, bid, ask);
+         CREATE INDEX IF NOT EXISTS idx_qrollup_mkt_sym_clk_bkt ON quote_rollup_100ms (market, symbol, clock_mode, bucket_ns);
+         PRAGMA locking_mode = NORMAL; PRAGMA journal_mode = WAL;",
     )
     .map_err(|e| format!("rebuild bench idx: {e}"))?;
 

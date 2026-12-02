@@ -662,7 +662,6 @@ pub fn rebuild_quote_rollups(conn: &mut Connection) -> Result<(), String> {
         let sql = format!(
             "SELECT market, symbol, {ts_col}, bid, ask, mid, health, source
              FROM quote_events
-             WHERE {ts_col} IS NOT NULL
              ORDER BY market ASC, symbol ASC, {ts_col} ASC, rowid ASC"
         );
         struct RollupRow {
@@ -690,7 +689,7 @@ pub fn rebuild_quote_rollups(conn: &mut Connection) -> Result<(), String> {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<i64>>(2)?,
                         r.get::<_, f64>(3)?,
                         r.get::<_, f64>(4)?,
                         r.get::<_, f64>(5)?,
@@ -702,8 +701,11 @@ pub fn rebuild_quote_rollups(conn: &mut Connection) -> Result<(), String> {
 
             let mut cur: Option<RollupRow> = None;
             for item in rows {
-                let (mkt, sym, ts, bid, ask, mid, health, src) =
+                let (mkt, sym, ts_opt, bid, ask, mid, health, src) =
                     item.map_err(|e| format!("read quote row: {e}"))?;
+                let Some(ts) = ts_opt else {
+                    continue;
+                };
                 let bkt = ts.div_euclid(ROLLUP_BUCKET_NS) * ROLLUP_BUCKET_NS;
                 let same_bucket = cur
                     .as_ref()
