@@ -288,7 +288,7 @@ def test_doc21_workbench_contracts_and_archive_batch_exporter(tmp_path: Path) ->
     idx_sha = hashlib.sha256(idx_line.encode("utf-8")).hexdigest()
     snap_dir = rec_root / "snapshots" / "usdm" / "20261115" / idx_sha[:16]
     snap_dir.mkdir(parents=True)
-    (snap_dir / "chunks.jsonl").write_text(idx_line, encoding="utf-8")
+    (snap_dir / "chunks.jsonl").write_bytes(idx_line.encode("utf-8"))
 
     manifest_doc = {
         "revision_id": "rev-doc21",
