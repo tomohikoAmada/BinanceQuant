@@ -39,7 +39,7 @@ fn acquire_index_write_lock(db_path: &Path) -> Arc<Mutex<()>> {
         .clone()
 }
 
-pub const INDEX_SCHEMA_VERSION: &str = "3";
+pub const INDEX_SCHEMA_VERSION: &str = "4";
 const ROLLUP_BUCKET_NS: i64 = 100_000_000; // 100ms
 const ROLLUP_THRESHOLD_ROWS: i64 = 12_000;
 
@@ -572,7 +572,7 @@ pub fn check_index_schema(db_path: &Path) -> Result<SchemaCheck, String> {
         Ok(SchemaCheck::ValidV2)
     } else {
         Ok(SchemaCheck::LegacyV1(format!(
-            "旧索引需从原档重建：检测到不兼容索引版本 {:?}。",
+            "旧索引需从原档重建：检测到不兼容索引版本 {:?}（旧版可能含未桥接增量衍生盘口，请使用 v4 重建）。",
             version
         )))
     }
@@ -823,7 +823,6 @@ pub fn import_real_files_cancellable(
     cancel: Option<&CancellationToken>,
     mut on_progress: Option<&mut dyn FnMut(usize, usize, &str)>,
 ) -> Result<IndexImportSummary, String> {
-    let t0 = Instant::now();
     if files.is_empty() {
         return Err("未提供可导入的真实数据文件。".to_string());
     }
@@ -832,6 +831,43 @@ pub fn import_real_files_cancellable(
             return Err(format!("真实数据文件不存在: {}", f.display()));
         }
     }
+    let total = files.len();
+    let mut idx = 0usize;
+    import_streaming_files_cancellable(
+        target_db_path,
+        market_override,
+        symbol_override,
+        append_existing,
+        false,
+        cancel,
+        || {
+            if idx >= total {
+                return Ok(None);
+            }
+            let file_path = files[idx].clone();
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(idx, total, &file_path.to_string_lossy());
+            }
+            idx += 1;
+            Ok(Some(file_path))
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn import_streaming_files_cancellable<F>(
+    target_db_path: &Path,
+    market_override: Option<&str>,
+    symbol_override: Option<&str>,
+    append_existing: bool,
+    delete_batch_after_ingest: bool,
+    cancel: Option<&CancellationToken>,
+    mut next_batch: F,
+) -> Result<IndexImportSummary, String>
+where
+    F: FnMut() -> Result<Option<PathBuf>, String>,
+{
+    let t0 = Instant::now();
     if let Some(parent) = target_db_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create index parent dir: {e}"))?;
     }
@@ -853,7 +889,7 @@ pub fn import_real_files_cancellable(
         nanos
     ));
 
-    // If appending to an existing valid v2 DB, snapshot it into staging first so original remains untouched on error.
+    // If appending to an existing valid v4 DB, snapshot it into staging first so original remains untouched on error.
     if append_existing && existing_was_valid {
         let src_conn =
             Connection::open(target_db_path).map_err(|e| format!("open existing index: {e}"))?;
@@ -864,6 +900,7 @@ pub fn import_real_files_cancellable(
     }
 
     struct ImportCounters {
+        files_imported: Vec<String>,
         quotes_inserted: usize,
         quotes_deduplicated: usize,
         trades_inserted: usize,
@@ -887,6 +924,7 @@ pub fn import_real_files_cancellable(
             .map_err(|e| format!("prep staging pragmas: {e}"))?;
 
         let mut counters = ImportCounters {
+            files_imported: vec![],
             quotes_inserted: 0,
             quotes_deduplicated: 0,
             trades_inserted: 0,
@@ -948,29 +986,33 @@ pub fn import_real_files_cancellable(
                 )
                 .map_err(|e| format!("prep conflict insert: {e}"))?;
 
-            for (file_idx, file_path) in files.iter().enumerate() {
+            while let Some(file_path) = next_batch()? {
                 if let Some(tok) = cancel {
                     if tok.is_cancelled() {
+                        if delete_batch_after_ingest {
+                            let _ = fs::remove_file(&file_path);
+                        }
                         return Err("CANCELED".to_string());
                     }
                 }
-                if let Some(cb) = on_progress.as_deref_mut() {
-                    cb(file_idx, files.len(), &file_path.to_string_lossy());
+                if !file_path.is_file() {
+                    return Err(format!("真实数据文件不存在: {}", file_path.display()));
                 }
+                let src_file_str = file_path.to_string_lossy().to_string();
+                counters.files_imported.push(src_file_str.clone());
                 let ext = file_path
                     .extension()
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let src_file_str = file_path.to_string_lossy().to_string();
                 let fallback_mkt = market_override
                     .map(normalize_market)
-                    .unwrap_or_else(|| infer_market_from_path(file_path));
+                    .unwrap_or_else(|| infer_market_from_path(&file_path));
                 let fallback_sym = symbol_override
                     .map(|s| s.trim().to_ascii_uppercase())
                     .unwrap_or_else(|| "UNKNOWN".to_string());
 
-                let file = File::open(file_path)
+                let file = File::open(&file_path)
                     .map_err(|e| format!("open {}: {e}", file_path.display()))?;
 
                 if ext == "csv" {
@@ -1170,9 +1212,39 @@ pub fn import_real_files_cancellable(
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "recorder".to_string());
 
-                    // 1) Recorder L2 orderbook frame OR bq_research OrderBookSnapshotEvent
-                    if (obj.get("bids").is_some() && obj.get("asks").is_some())
+                    let stream_str = obj
+                        .get("stream")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let state_str = obj
+                        .get("book_state")
+                        .or_else(|| obj.get("state"))
+                        .and_then(|v| v.as_str());
+
+                    // 0) Doc 22 Item 1 hard gate: NEVER import raw incremental diff_depth / DepthUpdateEvent rows
+                    //    as full L2 orderbook frames or derived BBO quotes!
+                    let state_is_synced = state_str
+                        .map(|s| matches!(s.trim().to_ascii_uppercase().as_str(), "SYNCHRONIZED" | "LIVE" | "OK"))
+                        .unwrap_or(false);
+                    let is_raw_incremental_depth = record_type == "DepthUpdateEvent"
+                        || record_type == "depth_update"
+                        || (stream_str == "diff_depth" && record_type != "orderbook_frame" && !state_is_synced);
+                    if is_raw_incremental_depth {
+                        counters.rows_rejected += 1;
+                        if counters.first_error_line.is_none() {
+                            counters.first_error_line = Some(line_idx + 1);
+                            counters.first_error_detail = Some(
+                                "拒绝直接导入原始增量 DepthUpdateEvent/diff_depth：必须先以基线快照桥接重建同步 L2 盘口。"
+                                    .to_string(),
+                            );
+                        }
+                        continue;
+                    }
+
+                    // 1) Synchronized L2 orderbook frame (Recorder query_orderbook or bridged archive exporter)
+                    if record_type == "orderbook_frame"
                         || record_type == "OrderBookSnapshotEvent"
+                        || (obj.get("bids").is_some() && obj.get("asks").is_some())
                     {
                         let ts = match parse_i64_val(
                             obj.get("receive_time_utc_ns")
@@ -1200,10 +1272,39 @@ pub fn import_real_files_cancellable(
                             .map(|ms| ms.saturating_mul(1_000_000))
                         })
                         .filter(|v| *v > 0);
+                        let update_id = parse_i64_val(
+                            obj.get("update_id")
+                                .or_else(|| obj.get("last_update_id"))
+                                .or_else(|| obj.get("final_update_id")),
+                        )
+                        .unwrap_or(0);
+                        if update_id <= 0 {
+                            counters.rows_rejected += 1;
+                            if counters.first_error_line.is_none() {
+                                counters.first_error_line = Some(line_idx + 1);
+                                counters.first_error_detail = Some(
+                                    "拒绝缺少有效 update_id (>0) 的盘口帧：请先完成基线快照桥接重建。"
+                                        .to_string(),
+                                );
+                            }
+                            continue;
+                        }
                         let bids = parse_levels(obj.get("bids"));
                         let asks = parse_levels(obj.get("asks"));
-                        if bids.is_empty() || asks.is_empty() {
+                        if bids.is_empty()
+                            || asks.is_empty()
+                            || bids[0][0] <= 0.0
+                            || bids[0][1] <= 0.0
+                            || asks[0][0] <= 0.0
+                            || asks[0][1] <= 0.0
+                        {
                             counters.rows_rejected += 1;
+                            if counters.first_error_line.is_none() {
+                                counters.first_error_line = Some(line_idx + 1);
+                                counters.first_error_detail = Some(
+                                    "拒绝无效盘口档位（空盘口或零/负数量顶档）。".to_string(),
+                                );
+                            }
                             continue;
                         }
                         let best_bid = bids[0][0];
@@ -1216,12 +1317,7 @@ pub fn import_real_files_cancellable(
                             .unwrap_or_else(|| compute_imbalance(&bids, &asks, 5));
                         let imb10 = parse_f64_val(obj.get("top_10_depth_imbalance"))
                             .unwrap_or_else(|| compute_imbalance(&bids, &asks, 10));
-                        let update_id = parse_i64_val(
-                            obj.get("update_id").or_else(|| obj.get("last_update_id")),
-                        )
-                        .unwrap_or(0);
-                        let health =
-                            health_from_state_str(obj.get("state").and_then(|v| v.as_str()));
+                        let health = health_from_state_str(state_str);
                         let chunk_id = obj
                             .get("source_chunk_id")
                             .and_then(|v| v.as_str())
@@ -1243,16 +1339,20 @@ pub fn import_real_files_cancellable(
                             counters.l2_frames_deduplicated += 1;
                         }
 
-                        // Populate top-of-book quote_events track idempotently
-                        let q_changed = quote_stmt
-                            .execute(params![
-                                mkt, sym, ts, exch_ts, best_bid, best_ask, mid, health, source_str, src_file_str
-                            ])
-                            .map_err(|e| format!("insert l2 top quote: {e}"))?;
-                        if q_changed > 0 {
-                            counters.quotes_inserted += 1;
-                        } else {
-                            counters.quotes_deduplicated += 1;
+                        // Only derive top-of-book quote from verified healthy, non-crossed synchronized L2 frames
+                        // and tag source distinctly from independent book_ticker quotes.
+                        if health == 1 && best_bid > 0.0 && best_ask > 0.0 && best_bid < best_ask {
+                            let derived_src = format!("{source_str}:l2_derived_bbo");
+                            let q_changed = quote_stmt
+                                .execute(params![
+                                    mkt, sym, ts, exch_ts, best_bid, best_ask, mid, health, derived_src, src_file_str
+                                ])
+                                .map_err(|e| format!("insert l2 top quote: {e}"))?;
+                            if q_changed > 0 {
+                                counters.quotes_inserted += 1;
+                            } else {
+                                counters.quotes_deduplicated += 1;
+                            }
                         }
                         continue;
                     }
@@ -1491,7 +1591,16 @@ pub fn import_real_files_cancellable(
                         counters.first_error_detail = Some(format!("不支持的记录类型: '{record_type}'"));
                     }
                 }
+                if delete_batch_after_ingest {
+                    let _ = fs::remove_file(&file_path);
+                }
             }
+        }
+
+        if counters.files_imported.is_empty() {
+            tx.rollback().map_err(|e| format!("rollback empty stream import: {e}"))?;
+            drop(conn);
+            return Err("所选时窗内无已下载并校验通过的归档事件可建立索引。".to_string());
         }
 
         // CRITICAL SAFETY: If zero valid rows were accepted and any row was rejected (e.g. malformed file),
@@ -1572,7 +1681,7 @@ pub fn import_real_files_cancellable(
                     },
                     index_path: target_db_path.to_string_lossy().to_string(),
                     schema_version: INDEX_SCHEMA_VERSION.to_string(),
-                    files_imported: files.iter().map(|p| p.to_string_lossy().to_string()).collect(),
+                    files_imported: c.files_imported,
                     quotes_inserted: 0,
                     quotes_deduplicated: 0,
                     trades_inserted: 0,
@@ -1630,7 +1739,7 @@ pub fn import_real_files_cancellable(
                 },
                 index_path: target_db_path.to_string_lossy().to_string(),
                 schema_version: INDEX_SCHEMA_VERSION.to_string(),
-                files_imported: files.iter().map(|p| p.to_string_lossy().to_string()).collect(),
+                files_imported: c.files_imported,
                 quotes_inserted: c.quotes_inserted,
                 quotes_deduplicated: c.quotes_deduplicated,
                 trades_inserted: c.trades_inserted,

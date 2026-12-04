@@ -30,7 +30,7 @@ from bq_feed.events import (
 from bq_mcp.guard import ast_audit_strategy_source
 
 from .clocks import resolve_event_clock
-from .datasets import DatasetIntegrityError, load_frozen_dataset
+from .datasets import DatasetIntegrityError, load_frozen_dataset, verify_dataset_strict_eligibility
 from .experiments import get_experiment, get_trusted_candidate
 from .features_models import load_model_training_record
 from .store import (
@@ -384,6 +384,15 @@ def _default_spec_for_symbol(market: Market, symbol: str, observe_ns: int) -> An
     )
 
 
+class MidWindowSpecChangeError(RuntimeError):
+    """Raised when an immutable ReferenceObservationEvent spec changes after opening_visible_ns inside a strict single-pass run."""
+
+    def __init__(self, message: str, *, changes: list[dict[str, Any]], timeline: dict[str, list[dict[str, Any]]]) -> None:
+        super().__init__(message)
+        self.changes = changes
+        self.timeline = timeline
+
+
 def _resolve_instruments_and_brackets(
     visible_events: Sequence[FeedEvent],
     *,
@@ -392,25 +401,41 @@ def _resolve_instruments_and_brackets(
     clock_policy: str,
     as_of_utc_ns: int | None,
     strict_instrument_specs: bool = False,
+    allow_mid_window_spec_change: bool = False,
 ) -> tuple[dict[tuple[Market, str], Any], dict[tuple[Market, str], Any], Any, dict[str, Any]]:
-    """Resolve point-in-time frozen BmdInstrumentSpecs and USD-M brackets from ReferenceObservationEvents."""
+    """Resolve point-in-time frozen BmdInstrumentSpecs using an immutable `observed_at` timeline.
+
+    Doc 22 §4: Opening instrument initialization uses ONLY specs observed at or before the first
+    market event (`opening_visible_ns`), NEVER allowing a later/future spec observation inside the
+    window to retroactively govern earlier market ticks. If a later spec observation changes trading
+    filters mid-window, strict single-pass runs fail closed with `MidWindowSpecChangeError`.
+    """
     from bq_nautilus.instruments import (
         DEFAULT_USDM_TIER1_BRACKETS,
         LeverageBracketTier,
         UnknownInstrumentSpecError,
         bracket_tiers_from_binance_json,
         latest_instrument_spec_as_of,
+        spec_from_reference_event,
     )
 
     ref_obs = [ev for ev in visible_events if isinstance(ev, ReferenceObservationEvent)]
-    min_obs_ns = min(
-        (
-            vis
-            for e in visible_events
-            if (vis := resolve_event_clock(e, clock_policy=clock_policy).visible_ns) is not None and vis > 0
-        ),
-        default=1,
-    )
+    market_vis_times = [
+        vis
+        for e in visible_events
+        if not isinstance(e, (ReferenceObservationEvent, StreamHealthEvent))
+        and (vis := resolve_event_clock(e, clock_policy=clock_policy).visible_ns) is not None
+        and vis > 0
+    ]
+    all_vis_times = [
+        vis
+        for e in visible_events
+        if (vis := resolve_event_clock(e, clock_policy=clock_policy).visible_ns) is not None and vis > 0
+    ]
+    min_obs_ns = min(all_vis_times, default=1)
+    opening_visible_ns = min(market_vis_times, default=min_obs_ns)
+    if as_of_utc_ns is not None:
+        opening_visible_ns = min(opening_visible_ns, int(as_of_utc_ns))
 
     keys: set[tuple[Market, str]] = {(target_market, target_symbol)}
     for ev in visible_events:
@@ -419,25 +444,90 @@ def _resolve_instruments_and_brackets(
     specs_map: dict[tuple[Market, str], Any] = {}
     instruments_map: dict[tuple[Market, str], Any] = {}
     spec_provenance: dict[str, dict[str, Any]] = {}
+    spec_timelines: dict[str, list[dict[str, Any]]] = {}
+    mid_window_changes: list[dict[str, Any]] = []
 
     for mkt, sym in sorted(keys, key=lambda x: (x[0].value, x[1])):
+        key_label = f"{mkt.value}:{sym}"
+        # Build immutable observed_at timeline up to effective_cutoff (as_of_utc_ns)
+        timeline_entries: list[tuple[int, Any]] = []
+        for ev in ref_obs:
+            if ev.market != mkt or ev.symbol != sym or ev.source_kind != "exchange_info":
+                continue
+            if ev.status != "VALID":
+                continue
+            vis = resolve_event_clock(ev, clock_policy=clock_policy).visible_ns
+            if vis is None or (as_of_utc_ns is not None and vis > int(as_of_utc_ns)):
+                continue
+            try:
+                sp = spec_from_reference_event(ev)
+            except Exception:
+                continue
+            timeline_entries.append((int(vis), sp))
+        timeline_entries.sort(key=lambda pair: pair[0])
+        spec_timelines[key_label] = [
+            {
+                "observed_at_ns": str(vis_ns),
+                "tick_size": str(sp.tick_size),
+                "step_size": str(sp.step_size),
+                "min_notional": str(sp.min_notional),
+                "trading_status": sp.trading_status,
+                "source": sp.source,
+            }
+            for vis_ns, sp in timeline_entries
+        ]
+
+        # Strictly resolve opening spec as of opening_visible_ns (NEVER future cutoff!)
         try:
             spec = latest_instrument_spec_as_of(
                 ref_obs,
                 market=mkt,
                 symbol=sym,
-                as_of_utc_ns=as_of_utc_ns,
+                as_of_utc_ns=opening_visible_ns,
                 require_trading=False,
             )
             prov_status = "measured_frozen_spec"
         except UnknownInstrumentSpecError:
             if strict_instrument_specs and (mkt, sym) == (target_market, target_symbol):
                 raise
-            spec = _default_spec_for_symbol(mkt, sym, min_obs_ns)
+            spec = _default_spec_for_symbol(mkt, sym, opening_visible_ns)
             prov_status = "assumed_default_fixture"
+
+        # Detect any later spec observation within (opening_visible_ns, as_of_utc_ns] that changes rules!
+        for vis_ns, later_sp in timeline_entries:
+            if vis_ns <= opening_visible_ns:
+                continue
+            if (
+                later_sp.tick_size != spec.tick_size
+                or later_sp.step_size != spec.step_size
+                or later_sp.min_notional != spec.min_notional
+                or later_sp.trading_status != spec.trading_status
+            ):
+                mid_window_changes.append(
+                    {
+                        "instrument": key_label,
+                        "opening_visible_ns": str(opening_visible_ns),
+                        "observed_at_ns": str(vis_ns),
+                        "opening_spec": {
+                            "tick_size": str(spec.tick_size),
+                            "step_size": str(spec.step_size),
+                            "min_notional": str(spec.min_notional),
+                            "trading_status": spec.trading_status,
+                            "source": spec.source,
+                        },
+                        "later_spec": {
+                            "tick_size": str(later_sp.tick_size),
+                            "step_size": str(later_sp.step_size),
+                            "min_notional": str(later_sp.min_notional),
+                            "trading_status": later_sp.trading_status,
+                            "source": later_sp.source,
+                        },
+                    }
+                )
+
         specs_map[(mkt, sym)] = spec
         instruments_map[(mkt, sym)] = spec.to_nautilus_instrument()
-        spec_provenance[f"{mkt.value}:{sym}"] = {
+        spec_provenance[key_label] = {
             "source": spec.source,
             "status": prov_status,
             "trading_status": spec.trading_status,
@@ -445,7 +535,18 @@ def _resolve_instruments_and_brackets(
             "step_size": str(spec.step_size),
             "min_notional": str(spec.min_notional),
             "observe_time_utc_ns": str(spec.observe_time_utc_ns),
+            "opening_visible_ns": str(opening_visible_ns),
+            "timeline_count": len(timeline_entries),
+            "spec_timeline": spec_timelines[key_label],
         }
+
+    if mid_window_changes and not allow_mid_window_spec_change:
+        raise MidWindowSpecChangeError(
+            f"Instrument spec changed after opening_visible_ns={opening_visible_ns} ({len(mid_window_changes)} mid-window update(s)); "
+            "single-pass Nautilus BacktestEngine cannot apply future rules retroactively to earlier ticks.",
+            changes=mid_window_changes,
+            timeline=spec_timelines,
+        )
 
     # Resolve USD-M leverage brackets from frozen reference observations if available
     brackets: tuple[LeverageBracketTier, ...] | None = None
@@ -1350,7 +1451,15 @@ def _resolve_execution_context(
 
     clock_policy = str(ds_manifest.get("clock_policy") or "recorder_receive_utc_ns")
     dependency_policy = str(ds_manifest.get("dependency_policy") or "strict_no_gap")
-    strict_clock = not dependency_policy.startswith("exploratory")
+    exploratory_policy = dependency_policy.startswith("exploratory") or dependency_policy == "allow_partial"
+    strict_clock = not exploratory_policy
+    gate_err = verify_dataset_strict_eligibility(
+        ds_manifest,
+        strict_clock=strict_clock,
+        allow_partial=exploratory_policy,
+    )
+    if gate_err is not None:
+        return None, gate_err
     target_market_str = str(exp.get("market") or ds_manifest.get("market") or "SPOT")
     target_market = Market(target_market_str)
     declared_syms = list(
@@ -1433,25 +1542,51 @@ def _resolve_execution_context(
                 "next_action": "Train a walk-forward model via train_model and pass model_id",
             }
         else:
-            model_bundle, model_rec = load_model_training_record(store, model_id)
-            model_available_at_ns = int(model_rec.get("model_available_at_ns") or model_bundle.trained_until_ns)
-            post_model_quotes = [
-                e
-                for e in target_events
-                if isinstance(e, BookTickerEvent)
-                and (vis := resolve_event_clock(e, clock_policy=clock_policy).visible_ns) is not None
-                and vis >= model_available_at_ns
-                and vis > model_bundle.trained_until_ns
-            ]
-            if not post_model_quotes:
+            try:
+                model_bundle, model_rec = load_model_training_record(store, model_id)
+            except (FileNotFoundError, ValueError) as exc:
                 model_block = {
                     "status": "BLOCKED",
-                    "code": "MODEL_NOT_YET_AVAILABLE",
-                    "model_available_at_ns": str(model_available_at_ns),
-                    "trained_until_ns": str(model_bundle.trained_until_ns),
-                    "reason": "Evaluation window has no ticks strictly after model_available_at_ns / trained_until_ns",
-                    "next_action": "Evaluate on a post-training OOS window after model_available_at_ns",
+                    "code": "MODEL_RESOLUTION_ERROR",
+                    "model_id": model_id,
+                    "reason": str(exc),
+                    "next_action": "Train a clean attempt via train_model and pass its immutable attempt_id",
                 }
+            else:
+                if (not exploratory_policy) and (
+                    model_rec.get("promotable") is False
+                    or model_rec.get("diagnostic_only") is True
+                    or str(model_rec.get("status", "")).upper() == "INSUFFICIENT"
+                    or getattr(model_bundle.metadata, "diagnostic_only", False)
+                ):
+                    model_block = {
+                        "status": "BLOCKED",
+                        "code": "NON_PROMOTABLE_MODEL",
+                        "model_id": model_id,
+                        "model_status": model_rec.get("status", model_bundle.metadata.status),
+                        "folds_evaluated": model_rec.get("folds_evaluated"),
+                        "reason": "Model attempt is non-promotable / diagnostic-only (e.g. 0 folds or partial coverage) and cannot pass strict validation/backtest",
+                        "next_action": "Train a promotable walk-forward model with valid OOS folds on complete data",
+                    }
+                else:
+                    model_available_at_ns = int(model_rec.get("model_available_at_ns") or model_bundle.trained_until_ns)
+                    post_model_quotes = [
+                        e
+                        for e in target_events
+                        if isinstance(e, BookTickerEvent)
+                        and (vis := resolve_event_clock(e, clock_policy=clock_policy).visible_ns) is not None
+                        and vis >= model_available_at_ns
+                        and vis > model_bundle.trained_until_ns
+                    ]
+                    if not post_model_quotes:
+                        model_block = {
+                            "status": "BLOCKED",
+                            "code": "MODEL_NOT_YET_AVAILABLE",
+                            "model_available_at_ns": str(model_available_at_ns),
+                            "trained_until_ns": str(model_bundle.trained_until_ns),
+                            "reason": "Evaluation window has no ticks strictly after model_available_at_ns / trained_until_ns",
+                            "next_action": "Evaluate on a post-training OOS window after model_available_at_ns",
+                        }
 
     return {
         "exp": exp,
@@ -1592,6 +1727,7 @@ def validate_strategy(
             "next_action": "Run validation in the locked Python 3.13 Nautilus environment",
         }
 
+    exploratory_val = str(ctx["dependency_policy"]).startswith("exploratory") or str(ctx["dependency_policy"]) == "allow_partial"
     try:
         specs_map, instruments_map, brackets, spec_prov = _resolve_instruments_and_brackets(
             ctx["visible_events"],
@@ -1600,7 +1736,17 @@ def validate_strategy(
             clock_policy=ctx["clock_policy"],
             as_of_utc_ns=ctx["stream_meta"]["effective_cutoff_ns"],
             strict_instrument_specs=bool(ctx["adopted_fill"].get("strict_instrument_specs", False)),
+            allow_mid_window_spec_change=exploratory_val,
         )
+    except MidWindowSpecChangeError as exc:
+        return {
+            "status": "BLOCKED",
+            "code": "FUTURE_OR_MID_WINDOW_SPEC_CHANGE",
+            "reason": str(exc),
+            "mid_window_spec_changes": exc.changes,
+            "spec_timeline": exc.timeline,
+            "next_action": "Split evaluation at the spec observed_at_ns boundary so earlier ticks use only rules known at opening_visible_ns",
+        }
     except UnknownInstrumentSpecError as exc:
         return {
             "status": "BLOCKED",
@@ -2284,6 +2430,7 @@ def run_backtest(
 
     nautilus_ver = pkg_version("nautilus_trader")
 
+    exploratory_run = str(dependency_policy).startswith("exploratory") or str(dependency_policy) == "allow_partial"
     try:
         specs_map, instruments_map, brackets, spec_prov = _resolve_instruments_and_brackets(
             visible_events,
@@ -2292,7 +2439,26 @@ def run_backtest(
             clock_policy=clock_policy,
             as_of_utc_ns=stream_meta["effective_cutoff_ns"],
             strict_instrument_specs=bool(ctx["adopted_fill"].get("strict_instrument_specs", False)),
+            allow_mid_window_spec_change=exploratory_run,
         )
+    except MidWindowSpecChangeError as exc:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        store.update_job(
+            job_id,
+            status="failed",
+            stage="instrument_spec_timeline",
+            error_code="FUTURE_OR_MID_WINDOW_SPEC_CHANGE",
+            error_message=str(exc),
+        )
+        return {
+            "status": "BLOCKED",
+            "code": "FUTURE_OR_MID_WINDOW_SPEC_CHANGE",
+            "job_id": job_id,
+            "reason": str(exc),
+            "mid_window_spec_changes": exc.changes,
+            "spec_timeline": exc.timeline,
+            "next_action": "Truncate cutoff before the later spec observation or split into segmented runs at observed_at_ns",
+        }
     except UnknownInstrumentSpecError as exc:
         shutil.rmtree(staging_dir, ignore_errors=True)
         store.update_job(
@@ -2362,8 +2528,10 @@ def run_backtest(
     book_type_str = res["book_type"]
     ticks_seen = int(telem["ticks_seen"])
     healthy_ticks_seen = int(telem["healthy_ticks_seen"])
-    exploratory_mode = dependency_policy.startswith("exploratory")
-    coverage_ratio = round(healthy_ticks_seen / ticks_seen, 6) if ticks_seen > 0 else 0.0
+    exploratory_mode = dependency_policy.startswith("exploratory") or dependency_policy == "allow_partial"
+    ds_partial = bool(ctx["ds_manifest"].get("partial_coverage") or int(ctx["ds_manifest"].get("missing_chunks") or 0) > 0)
+    delivered_health_ratio = round(healthy_ticks_seen / ticks_seen, 6) if ticks_seen > 0 else 0.0
+    coverage_ratio = delivered_health_ratio
 
     # In strict mode, a window with 0 healthy ticks (e.g. unrecovered GAP across the entire window)
     # cannot be reported as PASSED; mark explicit INSUFFICIENT_COVERAGE!
@@ -2371,6 +2539,7 @@ def run_backtest(
         run_status = "INSUFFICIENT_COVERAGE"
     else:
         run_status = "PASSED"
+    run_promotable = bool(run_status == "PASSED" and not ds_partial and clock_policy == "recorder_receive_utc_ns")
 
     # Sensitivity evaluation: explicitly NOT_EVALUATED when sensitivity_sweep=False!
     fees_cfg = ctx["scenario"].get("fees", {})
@@ -2457,6 +2626,11 @@ def run_backtest(
         "run_id": run_id,
         "attempt_id": attempt_id,
         "status": run_status,
+        "promotable": run_promotable,
+        "coverage_status": "PARTIAL" if ds_partial else "COMPLETE",
+        "partial_coverage": ds_partial,
+        "requested_window_complete": not ds_partial,
+        "delivered_health_ratio": delivered_health_ratio,
         "trades_count": len(fills),
         "fills_count": len(fills),
         "orders_count": len(orders),

@@ -7,9 +7,11 @@ pub mod task_manager;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 use tauri::{Manager, State};
 
 use bench_suite::{BenchmarkReport, SuiteCatalogEntry};
@@ -857,7 +859,10 @@ fn start_archive_index_task(
             .arg("--symbol")
             .arg(&norm_sym)
             .arg("--batch-rows")
-            .arg("50000");
+            .arg("50000")
+            .arg("--stream-progress")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if let Some(rev) = revision_id.as_deref().filter(|v| !v.trim().is_empty()) {
             cmd.arg("--revision-id").arg(rev.trim());
         }
@@ -870,98 +875,173 @@ fn start_archive_index_task(
         if let Some(e) = end_utc_ns.as_deref().filter(|v| !v.trim().is_empty()) {
             cmd.arg("--end-utc-ns").arg(e.trim());
         }
-        let output = match cmd.output() {
-            Ok(o) => o,
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
             Err(e) => {
                 let _ = fs::remove_dir_all(&batch_dir);
                 tm.finish_failed(&tid, format!("启动归档解码脚本失败: {e}"));
                 return;
             }
         };
-        if !output.status.success() {
-            let err_txt = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let _ = fs::remove_dir_all(&batch_dir);
-            tm.finish_failed(&tid, format!("归档解码失败: {err_txt}"));
-            return;
-        }
-        if token.is_cancelled() {
-            let _ = fs::remove_dir_all(&batch_dir);
-            tm.finish_canceled(&tid, "已取消归档建索引（保留已下载归档与原索引）");
-            return;
-        }
-
-        let stdout_str = String::from_utf8_lossy(&output.stdout);
-        let parsed: serde_json::Value = match serde_json::from_str(stdout_str.trim()) {
-            Ok(v) => v,
-            Err(e) => {
+        let stdout_pipe = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
                 let _ = fs::remove_dir_all(&batch_dir);
-                tm.finish_failed(&tid, format!("解析解码结果失败: {e}"));
+                tm.finish_failed(&tid, "归档解码子进程缺少标准输出管道".to_string());
                 return;
             }
         };
-        let batch_files: Vec<PathBuf> = parsed
-            .get("batch_files")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(PathBuf::from))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let stderr_pipe = child.stderr.take();
+        let stderr_handle = std::thread::spawn(move || {
+            let mut buf = String::new();
+            if let Some(mut err_r) = stderr_pipe {
+                let _ = err_r.read_to_string(&mut buf);
+            }
+            buf
+        });
 
-        if batch_files.is_empty() {
-            let _ = fs::remove_dir_all(&batch_dir);
-            tm.finish_failed(&tid, "所选时窗内无已下载并校验通过的归档事件可建立索引。".to_string());
-            return;
-        }
+        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        let stdout_handle = std::thread::spawn(move || {
+            let reader = BufReader::new(stdout_pipe);
+            for line in reader.lines() {
+                match line {
+                    Ok(l) => {
+                        if tx.send(Ok(l)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("读取归档解码输出失败: {e}")));
+                        break;
+                    }
+                }
+            }
+        });
 
-        tm.update_progress(
-            &tid,
-            &format!("阶段 2/2：正在分批写入行情 SQLite 索引（共 {} 批）…", batch_files.len()),
-            0,
-            Some(batch_files.len() as u64),
-        );
         let idx_path = resolve_partitioned_index_path(
             &default_app_cache_dir(),
             Path::new(&data_root),
             revision_id.as_deref(),
         );
-        let mut cb = |done: usize, total: usize, cur_file: &str| {
-            let name = Path::new(cur_file)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| cur_file.to_string());
-            tm.update_progress(
-                &tid,
-                &format!("写入索引批次：{name}"),
-                done as u64,
-                Some(total as u64),
-            );
-        };
-        let import_res = sqlite_index::import_real_files_cancellable(
+        let mut done_payload: Option<serde_json::Value> = None;
+        let mut batches_ingested: u64 = 0;
+
+        let import_res = sqlite_index::import_streaming_files_cancellable(
             &idx_path,
-            &batch_files,
             Some(&norm_mkt),
             Some(&norm_sym),
             append_existing.unwrap_or(true),
+            true, // delete each temporary batch JSONL immediately after ingesting -> bounded disk!
             Some(&token),
-            Some(&mut cb),
+            || loop {
+                if token.is_cancelled() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("CANCELED".to_string());
+                }
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Ok(line)) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let msg: serde_json::Value = serde_json::from_str(trimmed)
+                            .map_err(|e| format!("解析归档解码流事件失败: {e}"))?;
+                        let ev_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if ev_type == "batch" {
+                            let path_str = msg
+                                .get("path")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| "解码批次消息缺少 path 字段".to_string())?;
+                            batches_ingested += 1;
+                            let rows_so_far = msg.get("total_rows").and_then(|v| v.as_u64()).unwrap_or(0);
+                            tm.update_progress(
+                                &tid,
+                                &format!("流式解码并写入第 {batches_ingested} 批（累计 {rows_so_far} 行）…"),
+                                batches_ingested,
+                                None,
+                            );
+                            return Ok(Some(PathBuf::from(path_str)));
+                        }
+                        if ev_type == "done" || msg.get("status").is_some() {
+                            done_payload = Some(msg);
+                            return Ok(None);
+                        }
+                    }
+                    Ok(Err(io_err)) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(io_err);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+                }
+            },
         );
+
+        if token.is_cancelled() {
+            let _ = child.kill();
+        }
+        let exit_status = child.wait();
+        let _ = stdout_handle.join();
+        let stderr_text = stderr_handle.join().unwrap_or_default();
         let _ = fs::remove_dir_all(&batch_dir);
 
+        if token.is_cancelled() {
+            tm.finish_canceled(&tid, "已取消归档建索引（已终止解码子进程并保留原索引）");
+            return;
+        }
+        match exit_status {
+            Ok(st) if !st.success() => {
+                let err_txt = stderr_text.trim();
+                let detail = if err_txt.is_empty() {
+                    format!("归档解码子进程异常退出 ({st})")
+                } else {
+                    format!("归档解码失败: {err_txt}")
+                };
+                tm.finish_failed(&tid, detail);
+                return;
+            }
+            Err(e) => {
+                tm.finish_failed(&tid, format!("等待归档解码子进程失败: {e}"));
+                return;
+            }
+            Ok(_) => {}
+        }
+
+        let parsed = done_payload.unwrap_or_else(|| serde_json::json!({}));
         match import_res {
             Ok(summary) => {
                 if summary.status.starts_with("REJECTED") {
                     tm.finish_failed(&tid, format!("索引构建被拒绝并保留旧索引：{}", summary.status));
                 } else {
+                    let partial_cov = parsed
+                        .get("partial_coverage")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let resolved_rev = parsed
+                        .get("revision_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .or(revision_id.clone());
+                    let stage_msg = if partial_cov {
+                        "可打开行情（索引构建完成 · 注意：本地为部分覆盖）"
+                    } else {
+                        "可打开行情（索引构建完成）"
+                    };
                     tm.finish_ok(
                         &tid,
-                        "可打开行情（索引构建完成）",
+                        stage_msg,
                         serde_json::json!({
                             "summary": summary,
                             "market": norm_mkt,
                             "symbol": norm_sym,
-                            "revision_id": revision_id,
+                            "revision_id": resolved_rev,
+                            "manifest_sha256": parsed.get("manifest_sha256"),
+                            "partial_coverage": partial_cov,
+                            "l2_reconstruction": parsed.get("l2_reconstruction"),
                             "start_utc_ns": start_utc_ns,
                             "end_utc_ns": end_utc_ns,
                             "chunks_decoded": parsed.get("chunks_decoded"),
@@ -971,7 +1051,7 @@ fn start_archive_index_task(
                 }
             }
             Err(e) if e == "CANCELED" => {
-                tm.finish_canceled(&tid, "已取消归档建索引（保留已下载归档与原索引）");
+                tm.finish_canceled(&tid, "已取消归档建索引（已终止解码子进程并保留原索引）");
             }
             Err(e) => {
                 tm.finish_failed(&tid, e);
@@ -1957,6 +2037,95 @@ mod tests {
         assert_eq!(tail_page.returned_frames, 25);
         assert!(tail_page.frames[0].exch_ts_ns.is_none());
         assert_eq!(tail_page.frames.last().unwrap().update_id, "15024");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_doc22_rejects_raw_depth_update_requires_v4_rebuild_and_streaming_cancel() {
+        let root = tmp_dir("wb_doc22_l2_gate");
+        let db = root.join("market_v4.sqlite3");
+
+        // 1. Legacy v3 SQLite index MUST be flagged LegacyV1 (rebuild required) after v4 bump
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO index_meta (key, value) VALUES ('schema_version', '3');",
+            )
+            .unwrap();
+        }
+        match sqlite_index::check_index_schema(&db).unwrap() {
+            sqlite_index::SchemaCheck::LegacyV1(msg) => {
+                assert!(msg.contains("3"), "expected legacy version message, got {msg}");
+            }
+            other => panic!("expected LegacyV1 for schema v3, got {other:?}"),
+        }
+
+        // 2. Raw unsynchronized DepthUpdateEvent / diff_depth MUST be rejected (0 L2 frames, 0 quotes!)
+        let raw_diff = root.join("raw_diff.jsonl");
+        fs::write(
+            &raw_diff,
+            "{\"event_type\":\"DepthUpdateEvent\",\"stream\":\"diff_depth\",\"market\":\"USD_M_PERPETUAL\",\"symbol\":\"BTCUSDT\",\"receive_time_utc_ns\":1794981600000000000,\"final_update_id\":12151954604851,\"bids\":[[\"64651.2\",\"0.0\"]],\"asks\":[[\"64651.3\",\"1.0\"]]}\n",
+        )
+        .unwrap();
+        let rej = sqlite_index::import_real_files_atomic(&db, &[raw_diff], None, None, false).unwrap();
+        assert_eq!(rej.rows_accepted, 0);
+        assert_eq!(rej.rows_rejected, 1);
+        assert_eq!(rej.l2_frames_inserted, 0);
+        assert_eq!(rej.quotes_inserted, 0);
+
+        // 3. Synchronized bridged L2 frame MUST succeed and tag derived BBO distinctly as :l2_derived_bbo
+        let synced = root.join("synced_l2.jsonl");
+        fs::write(
+            &synced,
+            "{\"record_type\":\"orderbook_frame\",\"market\":\"USD_M\",\"symbol\":\"BTCUSDT\",\"receive_time_utc_ns\":1794981600100000000,\"event_time_utc_ns\":1794981600000000000,\"update_id\":12151954604851,\"bids\":[[\"64651.2\",\"1.5\"]],\"asks\":[[\"64651.3\",\"2.0\"]],\"book_state\":\"SYNCHRONIZED\",\"source\":\"bq_archive_l2_bridge\"}\n",
+        )
+        .unwrap();
+        let ok = sqlite_index::import_real_files_atomic(&db, &[synced], None, None, false).unwrap();
+        assert_eq!(ok.status, "OK");
+        assert_eq!(ok.schema_version, "4");
+        assert_eq!(ok.l2_frames_inserted, 1);
+        assert_eq!(ok.quotes_inserted, 1);
+        let q_src: String = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT source FROM quote_events LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(q_src, "bq_archive_l2_bridge:l2_derived_bbo");
+
+        // 4. Streaming import cancellation mid-stream MUST delete temp batch, abort staging, and preserve live DB!
+        let batch_tmp = root.join("ephemeral_batch.jsonl");
+        fs::write(
+            &batch_tmp,
+            "{\"event_type\":\"BookTickerEvent\",\"market\":\"USD_M\",\"symbol\":\"BTCUSDT\",\"best_bid_price\":\"64660.0\",\"best_ask_price\":\"64660.1\",\"receive_time_utc_ns\":1794981605000000000}\n",
+        )
+        .unwrap();
+        let tok = tokio_util::sync::CancellationToken::new();
+        let mut yielded = 0usize;
+        let cancel_res = sqlite_index::import_streaming_files_cancellable(
+            &db,
+            Some("USD_M"),
+            Some("BTCUSDT"),
+            true,
+            true,
+            Some(&tok),
+            || {
+                if yielded == 0 {
+                    yielded += 1;
+                    Ok(Some(batch_tmp.clone()))
+                } else {
+                    tok.cancel();
+                    Err("CANCELED".to_string())
+                }
+            },
+        );
+        assert_eq!(cancel_res.unwrap_err(), "CANCELED");
+        assert!(!batch_tmp.exists(), "temporary batch JSONL MUST be deleted after ingest");
+        let quote_cnt: i64 = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM quote_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(quote_cnt, 1, "canceled streaming build MUST preserve original live DB");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -227,6 +227,73 @@ def inspect_datasets(
     }
 
 
+def verify_dataset_strict_eligibility(
+    manifest: dict[str, Any],
+    *,
+    strict_clock: bool = True,
+    allow_partial: bool = False,
+) -> dict[str, Any] | None:
+    """Shared Doc 22 §2/§3 gate for strict research consumers (features, training, validation, backtest).
+
+    Blocks:
+    1. Diagnostic-clock datasets (`clock_policy == 'exchange_event_diagnostic'`) from entering strict causal paths.
+    2. Partial/incomplete datasets (`partial_coverage=True` or missing in-window partition indexes/chunks) from
+       passing strict downstream gates unless caller explicitly opts into exploratory/partial mode.
+    """
+    clock_policy = str(manifest.get("clock_policy") or "recorder_receive_utc_ns")
+    if strict_clock and clock_policy == "exchange_event_diagnostic":
+        return {
+            "status": "BLOCKED",
+            "code": "CLOCK_POLICY_INCOMPATIBLE",
+            "dataset_id": manifest.get("dataset_id"),
+            "clock_policy": clock_policy,
+            "revision_id": manifest.get("revision_id"),
+            "reason": (
+                "Dataset was frozen under 'exchange_event_diagnostic' clock policy and cannot enter strict "
+                "first-visible feature export, strategy validation, or backtest."
+            ),
+            "next_action": (
+                "Re-freeze from the same immutable revision_id with clock_policy='recorder_receive_utc_ns' "
+                "for strict evaluation, or explicitly use exploratory mode for diagnostic inspection."
+            ),
+        }
+
+    coverage = manifest.get("window_coverage") if isinstance(manifest.get("window_coverage"), dict) else (
+        manifest.get("coverage") if isinstance(manifest.get("coverage"), dict) else {}
+    )
+    missing_part_idx = coverage.get("missing_partition_indexes") or []
+    missing_in_win = coverage.get("missing_in_window_chunks") or []
+    pending_in_win = coverage.get("pending_in_window_chunks") or []
+    missing_chunks_count = int(manifest.get("missing_chunks") or 0)
+    is_partial = bool(
+        manifest.get("partial_coverage")
+        or missing_chunks_count > 0
+        or len(missing_part_idx) > 0
+        or len(missing_in_win) > 0
+        or len(pending_in_win) > 0
+    )
+    if is_partial and not allow_partial:
+        return {
+            "status": "BLOCKED",
+            "code": "INSUFFICIENT_COVERAGE",
+            "dataset_id": manifest.get("dataset_id"),
+            "revision_id": manifest.get("revision_id"),
+            "coverage_status": "PARTIAL",
+            "partial_coverage": True,
+            "missing_chunks": missing_chunks_count,
+            "coverage": coverage,
+            "reason": (
+                "Dataset has partial/incomplete source coverage (missing partition indexes, chunks, or pending "
+                "in-window artifacts) and cannot pass strict research gates."
+            ),
+            "next_action": (
+                "Prefetch missing artifacts and re-freeze with require_complete=true, or explicitly pass "
+                "exploratory/allow_partial policy for non-promotable exploration."
+            ),
+        }
+    return None
+
+
 def _event_matches(
     ev: FeedEvent,
     *,
@@ -294,6 +361,7 @@ def freeze_dataset(
     frozen_events: list[FeedEvent] = []
     source_kind = "inline_events"
     resolved_revision = revision_id or "inline-v1"
+    source_manifest_sha256: str | None = None
     missing_chunks = 0
     cache_missing_chunks_total = 0
     window_coverage: dict[str, Any] = {}
@@ -363,8 +431,38 @@ def freeze_dataset(
                 load_mcp_export_chunks,
             )
 
+            rev_manifest_path: Path | None = None
+            if revision_id:
+                cand_rev = src_path / "revisions" / str(revision_id).strip() / "manifest.json"
+                if cand_rev.is_file():
+                    rev_manifest_path = cand_rev
+                else:
+                    # Check if latest.json matches requested revision_id; otherwise fail explicitly (no silent fallback!).
+                    try:
+                        latest_inv = inspect_recorder_cache(src_path, verify_manifest_sha=True)
+                    except RecorderArtifactError as exc:
+                        return {
+                            "status": "BLOCKED",
+                            "code": "MANIFEST_SHA_FAILED",
+                            "reason": str(exc),
+                            "next_action": "Re-fetch corrupted manifest via Recorder MCP",
+                        }
+                    if str(latest_inv.get("revision_id") or "") != str(revision_id).strip():
+                        return {
+                            "status": "BLOCKED",
+                            "code": "REVISION_NOT_FOUND",
+                            "requested_revision_id": str(revision_id),
+                            "latest_revision_id": latest_inv.get("revision_id"),
+                            "reason": f"Requested revision '{revision_id}' manifest not found locally under {src_path / 'revisions'}",
+                            "next_action": "Re-preview to lock an available revision or restore the historical revision manifest locally",
+                        }
+
             try:
-                inv = inspect_recorder_cache(src_path, verify_manifest_sha=True)
+                inv = inspect_recorder_cache(
+                    src_path,
+                    revision_manifest_path=rev_manifest_path,
+                    verify_manifest_sha=True,
+                )
             except RecorderArtifactError as exc:
                 return {
                     "status": "BLOCKED",
@@ -372,17 +470,19 @@ def freeze_dataset(
                     "reason": str(exc),
                     "next_action": "Re-fetch corrupted manifest via Recorder MCP",
                 }
-            if revision_id and inv["revision_id"] and str(revision_id) != str(inv["revision_id"]):
+            if revision_id and inv["revision_id"] and str(revision_id).strip() != str(inv["revision_id"]):
                 return {
                     "status": "BLOCKED",
                     "code": "REVISION_MISMATCH",
-                    "reason": f"Requested revision {revision_id} != cache revision {inv['revision_id']}",
-                    "next_action": "Pass matching revision_id or update cache revision",
+                    "reason": f"Requested revision {revision_id} != manifest revision {inv['revision_id']}",
+                    "next_action": "Verify the revision manifest integrity or re-preview",
                 }
             resolved_revision = str(inv["revision_id"] or resolved_revision)
+            source_manifest_sha256 = str(inv.get("manifest_sha256") or "")
             try:
                 refs = load_mcp_export_chunks(
                     src_path,
+                    revision_manifest_path=rev_manifest_path,
                     market_filter={mkt},
                     symbol_filter=sym_set,
                     stream_filter=strm_set,
@@ -524,6 +624,11 @@ def freeze_dataset(
     events_bytes = ("\n".join(json.dumps(r, sort_keys=True) for r in encoded_rows) + ("\n" if encoded_rows else "")).encode("utf-8")
     events_file_sha256 = hashlib.sha256(events_bytes).hexdigest()
 
+    is_partial_cov = bool(
+        window_coverage.get("missing_partition_indexes")
+        or window_coverage.get("missing_in_window_chunks")
+        or window_coverage.get("pending_in_window_chunks")
+    )
     identity_payload = {
         "source_kind": source_kind,
         "revision_id": resolved_revision,
@@ -535,6 +640,7 @@ def freeze_dataset(
         "warmup_ns": warmup_ns,
         "clock_policy": clock_policy,
         "dependency_policy": dependency_policy,
+        "partial_coverage": is_partial_cov,
         "chunks": chunk_meta,
         "events_content_hash": events_semantic_sha256,
     }
@@ -550,6 +656,7 @@ def freeze_dataset(
         "dataset_digest": dataset_digest,
         "source_kind": source_kind,
         "revision_id": resolved_revision,
+        "source_manifest_sha256": source_manifest_sha256,
         "market": mkt.value,
         "requested_symbols": sorted(sym_set) if sym_set else None,
         "requested_streams": sorted(strm_set) if strm_set else None,
@@ -566,11 +673,8 @@ def freeze_dataset(
         "chunk_count": len(chunk_meta),
         "missing_chunks": missing_chunks,
         "cache_missing_chunks_total": cache_missing_chunks_total,
-        "partial_coverage": bool(
-            window_coverage.get("missing_partition_indexes")
-            or window_coverage.get("missing_in_window_chunks")
-            or window_coverage.get("pending_in_window_chunks")
-        ),
+        "partial_coverage": is_partial_cov,
+        "coverage_status": "PARTIAL" if is_partial_cov else "COMPLETE",
         "window_coverage": window_coverage or None,
         "event_count": len(frozen_events),
         "gap_intervals": gap_intervals,

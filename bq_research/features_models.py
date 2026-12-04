@@ -17,7 +17,7 @@ from bq_feed.events import ReferenceObservationEvent, StreamHealthEvent
 from bq_model.bundle import DEFAULT_FEATURES, ModelBundle, fit_walk_forward_model
 
 from .clocks import resolve_event_clock
-from .datasets import load_frozen_dataset
+from .datasets import load_frozen_dataset, verify_dataset_strict_eligibility
 from .experiments import get_experiment
 from .store import ResearchWorkspaceStore, atomic_write_json, canonical_digest
 
@@ -33,8 +33,17 @@ def export_features(
 ) -> dict[str, Any]:
     """Compute strictly as-of causal features from a frozen dataset and persist features.parquet."""
     manifest, events = load_frozen_dataset(store, dataset_id)
-    clock_policy = str(manifest.get("clock_policy") or "recorder_receive_utc_ns")
-    effective_strict = strict_receive_time or (not str(dependency_policy).startswith("exploratory"))
+    exploratory = str(dependency_policy).startswith("exploratory") or str(dependency_policy) == "allow_partial"
+    effective_strict = bool(strict_receive_time) or (not exploratory)
+    gate_err = verify_dataset_strict_eligibility(
+        manifest,
+        strict_clock=effective_strict,
+        allow_partial=exploratory,
+    )
+    if gate_err is not None:
+        return gate_err
+
+    clock_policy = "recorder_receive_utc_ns" if effective_strict else str(manifest.get("clock_policy") or "recorder_receive_utc_ns")
     eng = FeatureEngine(strict_receive_time=effective_strict)
     state = FeatureState()
     rows: list[dict[str, Any]] = []
@@ -142,6 +151,7 @@ def export_features(
 
     healthy_count = sum(1 for r in rows if r["health_valid"])
     missingness_rate = round(1.0 - (healthy_count / len(rows)), 6) if rows else 1.0
+    is_partial_ds = bool(manifest.get("partial_coverage") or int(manifest.get("missing_chunks") or 0) > 0)
     meta = {
         "schema_version": "bq-feature-artifact.v1",
         "feature_artifact_id": feature_artifact_id,
@@ -150,8 +160,13 @@ def export_features(
         "dataset_digest": manifest["dataset_digest"],
         "feature_spec_id": feature_spec_id,
         "clock_policy": clock_policy,
+        "source_clock_policy": str(manifest.get("clock_policy") or "recorder_receive_utc_ns"),
         "as_of_utc_ns": str(as_of_utc_ns) if as_of_utc_ns is not None else None,
         "dependency_policy": dependency_policy,
+        "coverage_status": "PARTIAL" if is_partial_ds else "COMPLETE",
+        "partial_coverage": is_partial_ds,
+        "promotable": not is_partial_ds and clock_policy == "recorder_receive_utc_ns",
+        "source_coverage": manifest.get("window_coverage"),
         "row_count": len(rows),
         "healthy_row_count": healthy_count,
         "unhealthy_or_missing_rate": missingness_rate,
@@ -190,12 +205,27 @@ def train_model_for_experiment(
     n_splits: int | None = None,
     embargo_ns: int | None = None,
     model_id: str | None = None,
+    allow_partial: bool = False,
 ) -> dict[str, Any]:
-    """Train purged+embargoed Walk-Forward ModelBundle with explicit simulated model_available_at_ns."""
+    """Train purged+embargoed Walk-Forward ModelBundle with immutable per-attempt identity and model_available_at_ns."""
     exp = get_experiment(store, experiment_id)
     ds_manifest, _ = load_frozen_dataset(store, dataset_id)
+    gate_err = verify_dataset_strict_eligibility(
+        ds_manifest,
+        strict_clock=True,
+        allow_partial=allow_partial,
+    )
+    if gate_err is not None:
+        return gate_err
+
     if feature_artifact_id is None:
-        feat_meta = export_features(store, dataset_id=dataset_id)
+        feat_meta = export_features(
+            store,
+            dataset_id=dataset_id,
+            dependency_policy="allow_partial" if allow_partial else "strict_no_gap",
+        )
+        if feat_meta.get("status") == "BLOCKED":
+            return feat_meta
         feature_artifact_id = feat_meta["feature_artifact_id"]
     feat_meta, rows = load_feature_rows_artifact(store, feature_artifact_id)
     if feat_meta["dataset_digest"] != ds_manifest["dataset_digest"]:
@@ -204,6 +234,17 @@ def train_model_for_experiment(
             "code": "DATASET_FEATURE_MISMATCH",
             "reason": f"Feature artifact belongs to {feat_meta['dataset_id']}, not {dataset_id}",
             "next_action": "Export features from the matching frozen dataset_id",
+        }
+    if feat_meta.get("partial_coverage") and not allow_partial:
+        return {
+            "status": "BLOCKED",
+            "code": "INSUFFICIENT_COVERAGE",
+            "dataset_id": dataset_id,
+            "feature_artifact_id": feature_artifact_id,
+            "coverage_status": "PARTIAL",
+            "partial_coverage": True,
+            "reason": "Feature artifact was derived from a partial-coverage dataset and cannot enter strict training",
+            "next_action": "Re-freeze complete dataset or pass allow_partial=True for exploratory non-promotable training",
         }
 
     splits_cfg = exp.get("splits") or {}
@@ -263,55 +304,145 @@ def train_model_for_experiment(
         }
 
     fnames = tuple(exp.get("features") or DEFAULT_FEATURES)
-    mid_name = model_id or f"mdl-{canonical_digest([experiment_id, feature_artifact_id, split_id, seed])[:12]}"
-    bundle, report = fit_walk_forward_model(
-        train_rows,
-        targets,
-        label_end_times,
-        model_id=mid_name,
-        models_root=store.models_dir,
-        feature_names=fnames,
-        n_splits=resolved_n_splits,
-        embargo_ns=resolved_embargo,
-        market=target_market,
-        symbol=target_symbol,
-    )
-    built_at_utc = datetime.now(timezone.utc).isoformat()
-    model_available_at_ns = int(report.trained_until_ns) + int(train_build_delay_ns)
-
-    meta_record = {
-        "schema_version": "bq-model-training.v1",
-        "model_id": bundle.model_id,
+    # Doc 22 §8: Every training attempt gets an immutable unique attempt_id derived from the full training request
+    # (including embargo_ns, n_splits, train_build_delay_ns, feature_digest, seed, requested_model_id) and disambiguated
+    # on repeated/concurrent runs so prior passed records and available_at timestamps can NEVER be overwritten or aliased!
+    req_signature = {
         "experiment_id": experiment_id,
         "dataset_id": dataset_id,
+        "dataset_digest": ds_manifest.get("dataset_digest"),
         "feature_artifact_id": feature_artifact_id,
+        "feature_digest": feat_meta.get("feature_digest"),
         "split_id": split_id,
+        "n_splits": resolved_n_splits,
+        "embargo_ns": resolved_embargo,
         "seed": int(seed),
-        "status": report.status,
-        "promotable": report.promotable,
-        "diagnostic_only": report.diagnostic_only,
-        "folds_evaluated": report.folds_evaluated,
-        "oos_mse": report.oos_mse,
-        "oos_corr": report.oos_corr,
-        "trained_until_ns": str(report.trained_until_ns),
-        "model_available_at_ns": str(model_available_at_ns),
-        "built_at_utc": built_at_utc,
-        "model_digest": report.model_digest,
-        "bundle_dir": str(Path(report.bundle_dir)),
-        "train_sample_count": len(train_rows),
-        "search_trial_count": exp.get("search_trial_count", 1),
+        "train_build_delay_ns": int(train_build_delay_ns),
+        "horizon": horizon,
+        "features": list(fnames),
+        "requested_model_id": model_id,
     }
-    atomic_write_json(Path(report.bundle_dir) / "training_record.json", meta_record)
+    base_digest = canonical_digest(req_signature)[:12]
+    if model_id:
+        # Explicit caller alias: reject conflict if already exists under different params/directory
+        existing_prom = store.models_dir / model_id
+        existing_diag = store.models_dir / "_diagnostic" / model_id
+        if existing_prom.exists() or existing_diag.exists():
+            attempt_id = f"{model_id}-att-{base_digest[:8]}-{uuid4().hex[:6]}"
+        else:
+            attempt_id = model_id
+    else:
+        attempt_id = f"mdl-{base_digest}"
+        if (store.models_dir / attempt_id).exists() or (store.models_dir / "_diagnostic" / attempt_id).exists():
+            attempt_id = f"mdl-{base_digest}-{uuid4().hex[:6]}"
+
+    # Stage into a unique temporary directory first, then atomically publish bundle + training_record.json!
+    is_partial_cov = bool(ds_manifest.get("partial_coverage") or feat_meta.get("partial_coverage"))
+    staging_root = store.models_dir / f".staging_train_{uuid4().hex[:10]}"
+    staging_root.mkdir(parents=True, exist_ok=True)
+    try:
+        bundle, report = fit_walk_forward_model(
+            train_rows,
+            targets,
+            label_end_times,
+            model_id=attempt_id,
+            models_root=staging_root,
+            feature_names=fnames,
+            n_splits=resolved_n_splits,
+            embargo_ns=resolved_embargo,
+            market=target_market,
+            symbol=target_symbol,
+        )
+        effective_promotable = bool(report.promotable and not is_partial_cov)
+        effective_diagnostic = bool(report.diagnostic_only or is_partial_cov)
+        built_at_utc = datetime.now(timezone.utc).isoformat()
+        model_available_at_ns = int(report.trained_until_ns) + int(train_build_delay_ns)
+
+        weights_payload = {
+            "feature_names": list(bundle.metadata.feature_names),
+            "train_mean": list(bundle.metadata.train_mean),
+            "train_std": list(bundle.metadata.train_std),
+            "weights": list(bundle.metadata.weights),
+            "bias": bundle.metadata.bias,
+            "alpha": bundle.metadata.alpha,
+        }
+        weights_sha256 = canonical_digest(weights_payload)
+        weights_dir = store.models_dir / "_weights"
+        weights_dir.mkdir(parents=True, exist_ok=True)
+        weights_file = weights_dir / f"{weights_sha256[:24]}.json"
+        if not weights_file.is_file():
+            atomic_write_json(weights_file, weights_payload)
+
+        target_parent = (store.models_dir / "_diagnostic") if effective_diagnostic else store.models_dir
+        target_parent.mkdir(parents=True, exist_ok=True)
+        final_bundle_dir = target_parent / attempt_id
+
+        meta_record = {
+            "schema_version": "bq-model-training.v2",
+            "attempt_id": attempt_id,
+            "model_id": attempt_id,
+            "requested_model_id": model_id,
+            "experiment_id": experiment_id,
+            "dataset_id": dataset_id,
+            "dataset_digest": ds_manifest.get("dataset_digest"),
+            "feature_artifact_id": feature_artifact_id,
+            "feature_digest": feat_meta.get("feature_digest"),
+            "split_id": split_id,
+            "n_splits": resolved_n_splits,
+            "embargo_ns": str(resolved_embargo),
+            "train_build_delay_ns": str(int(train_build_delay_ns)),
+            "seed": int(seed),
+            "status": report.status,
+            "promotable": effective_promotable,
+            "diagnostic_only": effective_diagnostic,
+            "coverage_status": "PARTIAL" if is_partial_cov else "COMPLETE",
+            "partial_coverage": is_partial_cov,
+            "folds_evaluated": report.folds_evaluated,
+            "oos_mse": report.oos_mse,
+            "oos_corr": report.oos_corr,
+            "trained_until_ns": str(report.trained_until_ns),
+            "model_available_at_ns": str(model_available_at_ns),
+            "built_at_utc": built_at_utc,
+            "model_digest": report.model_digest,
+            "weights_sha256": weights_sha256,
+            "bundle_dir": str(final_bundle_dir),
+            "train_sample_count": len(train_rows),
+            "search_trial_count": exp.get("search_trial_count", 1),
+        }
+        staged_dir = Path(report.bundle_dir)
+        atomic_write_json(staged_dir / "training_record.json", meta_record)
+        staged_dir.rename(final_bundle_dir)
+    finally:
+        import shutil
+
+        shutil.rmtree(staging_root, ignore_errors=True)
     return meta_record
 
 
 def load_model_training_record(store: ResearchWorkspaceStore, model_id: str) -> tuple[ModelBundle, dict[str, Any]]:
-    for cand_dir in (store.models_dir / model_id, store.models_dir / "_diagnostic" / model_id):
-        if (cand_dir / "bundle.json").is_file():
-            bundle = ModelBundle.load(cand_dir)
-            rec = json.loads((cand_dir / "training_record.json").read_text(encoding="utf-8")) if (cand_dir / "training_record.json").is_file() else {}
-            return bundle, rec
-    raise FileNotFoundError(f"Unknown model_id '{model_id}' in {store.models_dir}")
+    prom_dir = store.models_dir / model_id
+    diag_dir = store.models_dir / "_diagnostic" / model_id
+    has_prom = (prom_dir / "bundle.json").is_file()
+    has_diag = (diag_dir / "bundle.json").is_file()
+    if has_prom and has_diag:
+        raise ValueError(
+            f"Ambiguous legacy model_id '{model_id}' exists in both promotable and _diagnostic directories; "
+            "re-train or specify an immutable attempt_id."
+        )
+    cand_dir = prom_dir if has_prom else (diag_dir if has_diag else None)
+    if cand_dir is None:
+        raise FileNotFoundError(f"Unknown model_id '{model_id}' in {store.models_dir}")
+    bundle = ModelBundle.load(cand_dir)
+    rec = (
+        json.loads((cand_dir / "training_record.json").read_text(encoding="utf-8"))
+        if (cand_dir / "training_record.json").is_file()
+        else {}
+    )
+    if rec.get("model_digest") and bundle.metadata.model_digest and rec["model_digest"] != bundle.metadata.model_digest:
+        raise ValueError(
+            f"Model digest mismatch for '{model_id}': record={rec['model_digest']} != bundle={bundle.metadata.model_digest}"
+        )
+    return bundle, rec
 
 
 __all__ = [

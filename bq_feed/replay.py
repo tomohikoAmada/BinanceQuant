@@ -30,23 +30,30 @@ from .events import (
 _MARKET_ALIASES = {
     "spot": Market.SPOT,
     "SPOT": Market.SPOT,
+    "spot_shared": Market.SPOT,
+    "SPOT_SHARED": Market.SPOT,
     "MARKET_SPOT": Market.SPOT,
     "usdm": Market.USDM,
     "um_perpetual": Market.USDM,
+    "um_shared": Market.USDM,
+    "UM_SHARED": Market.USDM,
     "USD_M_PERPETUAL": Market.USDM,
     "MARKET_USD_M_PERPETUAL": Market.USDM,
     "coinm": Market.COINM,
     "cm_perpetual": Market.COINM,
+    "cm_shared": Market.COINM,
+    "CM_SHARED": Market.COINM,
     "COIN_M_PERPETUAL": Market.COINM,
     "options": Market.OPTIONS,
     "OPTIONS": Market.OPTIONS,
+    "options_shared": Market.OPTIONS,
 }
 
 _MARKET_TO_RECORDER_CANDIDATES: dict[Market, tuple[str, ...]] = {
-    Market.SPOT: ("spot", "SPOT"),
-    Market.USDM: ("um_perpetual", "usdm", "USD_M_PERPETUAL"),
-    Market.COINM: ("cm_perpetual", "coinm", "COIN_M_PERPETUAL"),
-    Market.OPTIONS: ("options", "OPTIONS"),
+    Market.SPOT: ("spot", "SPOT", "spot_shared", "SPOT_SHARED"),
+    Market.USDM: ("um_perpetual", "usdm", "USD_M_PERPETUAL", "um_shared", "UM_SHARED"),
+    Market.COINM: ("cm_perpetual", "coinm", "COIN_M_PERPETUAL", "cm_shared", "CM_SHARED"),
+    Market.OPTIONS: ("options", "OPTIONS", "options_shared"),
 }
 
 _STREAM_ALIASES: dict[str, str] = {

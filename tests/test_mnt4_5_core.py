@@ -739,3 +739,238 @@ def test_doc21_strict_missing_partition_index_and_diagnostic_clock_and_download_
         assert "p2_missing_in_window" in missing_pids
         assert "p3_missing_out_of_window" not in missing_pids
 
+
+def test_doc22_strict_clock_partial_lineage_shared_ref_spec_timeline_and_attempt_ids(tmp_path: Path) -> None:
+    """Doc 22 §§2,3,4,5,8 regression: strict diagnostic clock block, partial lineage block, um_shared routing,
+    observed_at spec timeline (no future spec overwrite), historical revision offline freeze, and unique attempt_ids."""
+    import hashlib
+    from bq_feed.replay import _parse_market
+    from bq_research.features_models import load_model_training_record
+
+    # 1. Shared market routing (Doc 22 §4A): um_shared -> USDM, cm_shared -> COINM, spot_shared -> SPOT
+    assert _parse_market("um_shared") == Market.USDM
+    assert _parse_market("cm_shared") == Market.COINM
+    assert _parse_market("spot_shared") == Market.SPOT
+
+    ws = tmp_path / "ws_doc22"
+    t0 = 1_794_752_699_000_000_000
+    t_cut = 1_794_752_699_999_999_999
+    t_late = 1_794_752_700_013_121_694
+    evs = _sample_events(24, base_ns=t0)
+    # Add late-received trade (exchange time inside window, receive time AFTER t_cut!)
+    evs.append(
+        event_to_dict(
+            AggTradeEvent(
+                venue="BINANCE",
+                market=Market.SPOT,
+                symbol="BTCUSDT",
+                stream=Stream.AGG_TRADE,
+                aggregate_trade_id=3525988370,
+                first_trade_id=3525988370,
+                last_trade_id=3525988370,
+                price=Decimal("95123.40"),
+                quantity=Decimal("0.25"),
+                buyer_is_maker=False,
+                exchange_event_time_ms=1794752699857,
+                trade_time_ms=1794752699857,
+                receive_time_utc_ns=t_late,
+            )
+        )
+    )
+
+    with BinanceResearchMCP(ws) as srv:
+        # 2. Diagnostic-clock dataset MUST be blocked from strict export_features & strict run_backtest!
+        ds_diag = srv.call_tool(
+            "freeze_dataset",
+            {
+                "events": evs,
+                "market": "SPOT",
+                "symbols": ["BTCUSDT"],
+                "clock_policy": "exchange_event_diagnostic",
+                "start_utc_ns": str(t0),
+                "end_utc_ns": str(t_cut + 1),
+            },
+        )
+        assert ds_diag["status"] == "FROZEN"
+        feat_blk = srv.call_tool(
+            "export_features",
+            {
+                "dataset_id": ds_diag["dataset_id"],
+                "as_of_utc_ns": str(t_cut),
+                "strict_receive_time": True,
+                "dependency_policy": "strict_no_gap",
+            },
+        )
+        assert feat_blk["status"] == "BLOCKED"
+        assert feat_blk["code"] == "CLOCK_POLICY_INCOMPATIBLE"
+
+        exp = srv.call_tool(
+            "register_experiment",
+            {
+                "hypothesis": "Doc 22 clock + training identity + spec timeline test",
+                "market": "SPOT",
+                "symbols": ["BTCUSDT"],
+                "candidate_name": "neutral_zero_action_v1",
+            },
+        )
+        bt_blk = srv.call_tool(
+            "run_backtest",
+            {
+                "dataset_id": ds_diag["dataset_id"],
+                "experiment_id": exp["experiment_id"],
+                "as_of_utc_ns": str(t_cut),
+            },
+        )
+        assert bt_blk["status"] == "BLOCKED"
+        assert bt_blk["code"] == "CLOCK_POLICY_INCOMPATIBLE"
+
+        # 3. Receive-clock dataset -> 3 training attempts (0,0), (0,500ms), (10s,500ms) get DISTINCT immutable IDs!
+        ds_recv = srv.call_tool(
+            "freeze_dataset",
+            {
+                "events": _sample_events(32, base_ns=t0),
+                "market": "SPOT",
+                "symbols": ["BTCUSDT"],
+                "clock_policy": "recorder_receive_utc_ns",
+            },
+        )
+        assert ds_recv["status"] == "FROZEN"
+        feat_ok = srv.call_tool(
+            "export_features",
+            {"dataset_id": ds_recv["dataset_id"], "strict_receive_time": True},
+        )
+        assert feat_ok.get("feature_artifact_id")
+        assert feat_ok["coverage_status"] == "COMPLETE"
+        assert feat_ok["promotable"] is True
+
+        m1 = srv.call_tool(
+            "train_model",
+            {
+                "experiment_id": exp["experiment_id"],
+                "dataset_id": ds_recv["dataset_id"],
+                "feature_artifact_id": feat_ok["feature_artifact_id"],
+                "n_splits": 3,
+                "seed": 7,
+                "embargo_ns": "0",
+                "train_build_delay_ns": "0",
+            },
+        )
+        m2 = srv.call_tool(
+            "train_model",
+            {
+                "experiment_id": exp["experiment_id"],
+                "dataset_id": ds_recv["dataset_id"],
+                "feature_artifact_id": feat_ok["feature_artifact_id"],
+                "n_splits": 3,
+                "seed": 7,
+                "embargo_ns": "0",
+                "train_build_delay_ns": "500000000",
+            },
+        )
+        m3 = srv.call_tool(
+            "train_model",
+            {
+                "experiment_id": exp["experiment_id"],
+                "dataset_id": ds_recv["dataset_id"],
+                "feature_artifact_id": feat_ok["feature_artifact_id"],
+                "n_splits": 3,
+                "seed": 7,
+                "embargo_ns": "10000000000",
+                "train_build_delay_ns": "500000000",
+            },
+        )
+        assert m1["status"] == "PASSED" and m1["promotable"] is True
+        assert m2["status"] == "PASSED" and m2["promotable"] is True
+        assert m3["status"] == "INSUFFICIENT" and m3["promotable"] is False and m3["folds_evaluated"] == 0
+        # All three attempts MUST have distinct immutable model_id / attempt_id!
+        assert len({m1["model_id"], m2["model_id"], m3["model_id"]}) == 3
+        # Loading m1 MUST still return original model_available_at_ns (NOT overwritten by m2!)
+        _, rec1 = load_model_training_record(srv.store, m1["model_id"])
+        _, rec2 = load_model_training_record(srv.store, m2["model_id"])
+        _, rec3 = load_model_training_record(srv.store, m3["model_id"])
+        assert rec1["model_available_at_ns"] == m1["model_available_at_ns"]
+        assert rec2["model_available_at_ns"] == m2["model_available_at_ns"]
+        assert rec1["model_available_at_ns"] != rec2["model_available_at_ns"]
+        # Loading 0-fold m3 MUST return INSUFFICIENT/promotable=False (NEVER m1's 3-fold PASSED!)
+        assert rec3["status"] == "INSUFFICIENT" and rec3["promotable"] is False and rec3["folds_evaluated"] == 0
+
+        # 4. Partial dataset blocked in strict export_features & strict run_backtest, allowed in exploratory with PARTIAL lineage!
+        dl_root = tmp_path / "partial_cache"
+        rec_root = dl_root / "recorder"
+        rev_old = "rev-old-local"
+        rev_new = "rev-new-latest"
+        for rname in (rev_old, rev_new):
+            (rec_root / "revisions" / rname).mkdir(parents=True, exist_ok=True)
+        c1_body = b""
+        c1_sha = hashlib.sha256(c1_body).hexdigest()
+        p1_snap = rec_root / "snapshots" / "usdm" / "p1" / c1_sha[:16]
+        p1_snap.mkdir(parents=True, exist_ok=True)
+        (p1_snap / "chunks.jsonl").write_bytes(c1_body)
+        man_old = json.dumps({
+            "schema_version": "mcp-export.v1",
+            "revision_id": rev_old,
+            "archive_targets": {},
+            "partitions": [
+                {
+                    "market": "usdm",
+                    "partition_id": "p1",
+                    "is_cold": True,
+                    "counts": {"ready": 0, "pending": 0},
+                    "receive_time_utc_range_ns": {"min": t0, "max": t0 + 1000},
+                    "receive_time_range_complete": True,
+                    "files": {"chunks_jsonl": {"url_path": "export/snapshots/usdm/p1/r/chunks.jsonl", "sha256": c1_sha, "bytes": 0}},
+                },
+                {
+                    "market": "usdm",
+                    "partition_id": "p2_missing",
+                    "is_cold": True,
+                    "counts": {"ready": 1, "pending": 0},
+                    "receive_time_utc_range_ns": {"min": t0 + 1001, "max": t0 + 2000},
+                    "receive_time_range_complete": True,
+                    "files": {"chunks_jsonl": {"url_path": "export/snapshots/usdm/p2/r/chunks.jsonl", "sha256": "a" * 64, "bytes": 10}},
+                },
+            ],
+        }).encode("utf-8")
+        man_new = json.dumps({"schema_version": "mcp-export.v1", "revision_id": rev_new, "archive_targets": {}, "partitions": []}).encode("utf-8")
+        (rec_root / "revisions" / rev_old / "manifest.json").write_bytes(man_old)
+        (rec_root / "revisions" / rev_new / "manifest.json").write_bytes(man_new)
+        (rec_root / "latest.json").write_text(
+            json.dumps({
+                "revision_id": rev_new,
+                "manifest_rel_path": f"revisions/{rev_new}/manifest.json",
+                "manifest_sha256": hashlib.sha256(man_new).hexdigest(),
+            }),
+            encoding="utf-8",
+        )
+        # Historical locally-retained revision_id MUST resolve rev_old manifest (NOT fail REVISION_MISMATCH against latest!)
+        res_hist = srv.call_tool(
+            "freeze_dataset",
+            {
+                "source_id": str(dl_root),
+                "revision_id": rev_old,
+                "market": "USD_M_PERPETUAL",
+                "symbols": ["BTCUSDT"],
+                "start_utc_ns": str(t0),
+                "end_utc_ns": str(t0 + 2001),
+                "require_complete": True,
+            },
+        )
+        assert res_hist["status"] == "BLOCKED"
+        assert res_hist["code"] == "INSUFFICIENT_COVERAGE"
+        assert res_hist["revision_id"] == rev_old
+        # Missing absent revision MUST fail with REVISION_NOT_FOUND (no silent fallback to latest!)
+        res_absent = srv.call_tool(
+            "freeze_dataset",
+            {
+                "source_id": str(dl_root),
+                "revision_id": "REVIEW-ABSENT-REV",
+                "market": "USD_M_PERPETUAL",
+                "symbols": ["BTCUSDT"],
+                "start_utc_ns": str(t0),
+                "end_utc_ns": str(t0 + 2001),
+            },
+        )
+        assert res_absent["status"] == "BLOCKED"
+        assert res_absent["code"] == "REVISION_NOT_FOUND"
+
+

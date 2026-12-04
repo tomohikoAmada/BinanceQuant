@@ -1031,6 +1031,7 @@ async function computeDownloadPreview(): Promise<void> {
   const estDlBytes = numOrNull(nestedEst?.estimated_download_bytes ?? estResp?.estimated_bytes);
   const estRawBytes = numOrNull(nestedEst?.estimated_raw_bytes);
   const estCatBytes = numOrNull(nestedEst?.estimated_catalog_bytes);
+  const estManBytes = numOrNull(nestedEst?.estimated_manifest_bytes);
   const unknownSizeCount = numOrNull(nestedEst?.unknown_size_manifest_count);
   const partialCoverage = Boolean(nestedEst?.partial_coverage);
   const pendingOmitted = numOrNull(nestedEst?.pending_omitted_count);
@@ -1049,7 +1050,7 @@ async function computeDownloadPreview(): Promise<void> {
         : "待下载分块 未知";
     const bytesPart =
       estDlBytes !== null
-        ? `预计净下载 ${formatBytes(estDlBytes)}${unknownSizeCount && unknownSizeCount > 0 ? `（另有 ${unknownSizeCount} 个未报大小清单项）` : ""}`
+        ? `预计净下载 ${formatBytes(estDlBytes)}${estManBytes && estManBytes > 0 ? `（含 sidecar 清单 ${formatBytes(estManBytes)}）` : ""}${unknownSizeCount && unknownSizeCount > 0 ? `（另有 ${unknownSizeCount} 个未报大小清单项）` : ""}`
         : "预计净下载 未知";
     const covNote = partialCoverage
       ? ` · 部分覆盖${pendingOmitted ? `（未密封 ${pendingOmitted}）` : ""}${gapCount ? `（缺口 ${gapCount}）` : ""}`
@@ -1939,11 +1940,15 @@ function renderTasksDialogBody(): void {
           const isActive = ["queued", "running", "cancel_requested"].includes(t.state);
           const pctAttr = t.total && t.total > 0 ? `value="${t.completed}" max="${t.total}"` : "";
           const elapsedS = ((t.updated_at_ms - t.started_at_ms) / 1000).toFixed(1);
+          const partialCov = Boolean(t.result_ref && t.result_ref.partial_coverage === true);
           return `
             <div class="task-item">
               <div class="row" style="justify-content:space-between;">
                 <b>${esc(t.operation)}</b>
-                <span class="tag ${t.state === "completed" ? "ok" : t.state === "failed" ? "err" : isActive ? "warn" : "neutral"}">${esc(zhStatus(t.state))}</span>
+                <div class="row">
+                  ${partialCov ? `<span class="tag warn">部分覆盖</span>` : ""}
+                  <span class="tag ${t.state === "completed" ? "ok" : t.state === "failed" ? "err" : isActive ? "warn" : "neutral"}">${esc(zhStatus(t.state))}</span>
+                </div>
               </div>
               <div class="sub mono">${esc(t.scope)} · 阶段：${esc(t.stage)} · ${t.completed}${t.total !== null ? `/${t.total}` : ""} ${esc(t.unit)} · ${elapsedS}s</div>
               <progress ${pctAttr}></progress>
@@ -1979,13 +1984,27 @@ function renderTasksDialogBody(): void {
           const totalItems = Number(j.total_items ?? 0);
           const pctAttr = totalItems > 0 ? `value="${completedItems}" max="${totalItems}"` : "";
           const errRaw = j.last_error ? sanitizeDownloadError(String(j.last_error)).detail : "";
+          const specObj = j.spec && typeof j.spec === "object" ? (j.spec as Record<string, unknown>) : null;
+          const specMkt = typeof specObj?.market === "string" ? specObj.market : "";
+          const specSyms = Array.isArray(specObj?.symbols) ? specObj.symbols.map((s) => String(s)).join(",") : "";
+          const specStreams = Array.isArray(specObj?.requested_streams)
+            ? specObj.requested_streams.map((s) => String(s)).join(",")
+            : "";
+          const specRev =
+            (typeof specObj?.revision_id === "string" && specObj.revision_id) ||
+            (typeof j.revision_id === "string" && j.revision_id) ||
+            "—";
+          const specLine = specObj
+            ? `${specMkt.toUpperCase()} ${specSyms || "—"} [${specStreams || "—"}]`
+            : "旧任务（未持久化规格，重开会话需重新指定范围）";
           return `
             <div class="task-item">
               <div class="row" style="justify-content:space-between;">
                 <b class="mono">Recorder Job · ${esc(jid)}</b>
                 <span class="tag ${isCompleted ? "ok" : stLow === "failed" ? "err" : isActive ? "warn" : "neutral"}">${esc(zhStatus(st))}</span>
               </div>
-              <div class="sub mono">修订 ${esc(j.revision_id ?? "—")} · 已完成对象 ${esc(completedItems)}/${esc(totalItems || "?")} · 已校验字节 ${formatBytes(Number(j.completed_bytes ?? 0))}</div>
+              <div class="sub mono">修订 ${esc(specRev)} · ${esc(specLine)}</div>
+              <div class="sub mono">已完成对象 ${esc(completedItems)}/${esc(totalItems || "?")} · 已校验字节 ${formatBytes(Number(j.completed_bytes ?? 0))}</div>
               <progress ${pctAttr}></progress>
               ${errRaw ? `<div class="down" style="font-size:12px;">${esc(errRaw)}</div>` : ""}
               <div class="row">
@@ -2081,12 +2100,47 @@ function renderTasksDialogBody(): void {
       if (!jid || !state.cfg) return;
       const meta = state.recorderJobMeta[jid];
       const jobObj = state.remoteRecorderJobs.find((x) => String(x.job_id ?? x.id ?? "") === jid);
+      const spec =
+        jobObj && jobObj.spec && typeof jobObj.spec === "object"
+          ? (jobObj.spec as Record<string, unknown>)
+          : null;
+      const specSymbols = Array.isArray(spec?.symbols)
+        ? spec.symbols.map((s) => String(s).trim().toUpperCase()).filter(Boolean)
+        : [];
+      const specStreams = Array.isArray(spec?.requested_streams)
+        ? spec.requested_streams.map((s) => String(s).trim()).filter(Boolean)
+        : [];
       const revId =
-        meta?.revision_id ??
-        (typeof jobObj?.revision_id === "string" && jobObj.revision_id ? jobObj.revision_id : state.dataInsp?.revision_id ?? null);
-      const market = meta?.market ?? state.dlMarket;
-      const symbol = meta?.symbol ?? state.dlSymbol;
-      const streams = meta?.streams?.length ? meta.streams : Array.from(state.dlStreams);
+        (typeof spec?.revision_id === "string" && spec.revision_id.trim()) ||
+        (typeof jobObj?.revision_id === "string" && jobObj.revision_id.trim()) ||
+        meta?.revision_id ||
+        null;
+      const market =
+        (typeof spec?.market === "string" && spec.market.trim()) || meta?.market || "";
+      const symbol = specSymbols[0] || meta?.symbol || "";
+      const streams = specStreams.length ? specStreams : meta?.streams?.length ? meta.streams : [];
+      const startUtcNs =
+        (typeof spec?.start_utc_ns === "string" && spec.start_utc_ns.trim()) ||
+        (typeof spec?.start_utc_ns === "number" && Number.isFinite(spec.start_utc_ns) ? String(spec.start_utc_ns) : "") ||
+        meta?.start_utc_ns ||
+        null;
+      const endUtcNs =
+        (typeof spec?.end_utc_ns === "string" && spec.end_utc_ns.trim()) ||
+        (typeof spec?.end_utc_ns === "number" && Number.isFinite(spec.end_utc_ns) ? String(spec.end_utc_ns) : "") ||
+        meta?.end_utc_ns ||
+        null;
+
+      // Doc 22 Item 5: NEVER silently fall back to current download form state (state.dlMarket/state.dlStreams/null)
+      // when reopening a legacy job that lacks a persisted JobSpec!
+      if (!revId || !market || !symbol || !streams.length || !startUtcNs || !endUtcNs) {
+        setFeedback(
+          "err",
+          `已阻断建索引：任务 ${jid} 缺少持久化规格（revision_id / 市场 / 标的 / 流 / 时间窗），禁止静默回退当前表单参数。请在下载面板重新选择范围并确认后建立索引。`,
+        );
+        renderPage();
+        return;
+      }
+
       const exportScript = deriveArchiveExportScript(state.cfg.default_research_script);
       try {
         const task = await startArchiveIndexTask({
@@ -2095,13 +2149,13 @@ function renderTasksDialogBody(): void {
           market,
           symbol,
           streams,
-          startUtcNs: meta?.start_utc_ns ?? null,
-          endUtcNs: meta?.end_utc_ns ?? null,
+          startUtcNs,
+          endUtcNs,
           pythonBin: state.cfg.default_python_bin,
           exportScript,
           appendExisting: true,
         });
-        setFeedback("ok", `已启动归档建索引任务 ${task.id}（${market.toUpperCase()} ${symbol}），完成后可点击“在行情中打开”。`);
+        setFeedback("ok", `已启动归档建索引任务 ${task.id}（修订 ${revId} · ${market.toUpperCase()} ${symbol}），完成后可点击“在行情中打开”。`);
         ensureTaskPolling();
         await pollTasksOnce();
       } catch (err) {
