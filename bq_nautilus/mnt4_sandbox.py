@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal
 import gzip
@@ -53,6 +54,7 @@ from nautilus_trader.model import (
 from nautilus_trader.trading import Strategy
 
 from .custom_data import BMD_STREAM_QUALITY_DATATYPE, BmdStreamQualityData
+from .mnt4_latency import recalculate_soak_latency
 from .mnt4_risk import (
     Mnt4RiskConfig,
     PersistentUtcRiskStateStore,
@@ -990,6 +992,38 @@ def _audit_sort_key(doc: dict[str, Any], path: Path) -> tuple[int, str, int, str
     return (seg_key, str(doc.get("hour_utc", "")), reason_key, path.name)
 
 
+def _replay_hour_worker(args: tuple[str, str, int | None, bool, dict[str, Any]]) -> tuple[dict[str, Any], float]:
+    """Top-level picklable worker for independent per-hour checkpoint-resumed replay (Phase 2a)."""
+    audit_path_str, seg_work_dir_str, trade_every_n_quotes, allow_empty_terminal, spec_dict = args
+    from .instruments import BmdInstrumentSpec
+    from bq_feed.events import Market
+
+    spec = BmdInstrumentSpec(
+        market=Market.SPOT,
+        symbol=str(spec_dict["symbol"]),
+        base_asset=str(spec_dict["base_asset"]),
+        quote_asset=str(spec_dict["quote_asset"]),
+        tick_size=Decimal(str(spec_dict["tick_size"])),
+        step_size=Decimal(str(spec_dict["step_size"])),
+        min_notional=Decimal(str(spec_dict["min_notional"])),
+        observe_time_utc_ns=int(spec_dict["observe_time_utc_ns"]),
+        min_quantity=Decimal(str(spec_dict["min_quantity"])),
+        max_quantity=Decimal(str(spec_dict["max_quantity"])),
+        trading_status=str(spec_dict.get("trading_status", "TRADING")),
+    )
+    inst = spec.to_nautilus_instrument()
+    t_seg = time.monotonic()
+    res = replay_sealed_hour(
+        Path(audit_path_str),
+        spot_instrument=inst,
+        work_dir=Path(seg_work_dir_str),
+        trade_every_n_quotes=trade_every_n_quotes,
+        resume_from_checkpoint=True,
+        allow_empty_terminal_seal=allow_empty_terminal,
+    )
+    return res, (time.monotonic() - t_seg)
+
+
 def replay_sealed_run(
     audit_paths: Sequence[Path],
     *,
@@ -999,6 +1033,7 @@ def replay_sealed_run(
     require_complete_run: bool = True,
     expected_manifest: dict[str, Any] | None = None,
     expected_final_summary: dict[str, Any] | None = None,
+    chained_workers: int = 1,
 ) -> dict[str, Any]:
     """Replay full multi-hour run with bounded-memory streaming AND verify chain, checkpoints & every hour boundary."""
     if not audit_paths:
@@ -1177,22 +1212,50 @@ def replay_sealed_run(
             starting_equity_usdt=cfg.starting_equity_usdt,
         )
 
-    # Phase 2a: Chained per-hour replay (sequential, one BacktestEngine alive at a time)
+    # Phase 2a: Chained per-hour replay (each hour is independently resumed from its own checkpoint_start)
     t_replay_start = time.monotonic()
     chained_results: list[dict[str, Any]] = []
     chained_wall_secs: list[float] = []
-    for idx, (a_doc, a_path, _a_sha) in enumerate(ordered_audits):
-        t_seg = time.monotonic()
-        res_h = replay_sealed_hour(
-            a_path,
-            spot_instrument=spot_instrument,
-            work_dir=work_dir / f"seg_{idx:04d}_{a_doc['hour_utc']}",
-            trade_every_n_quotes=trade_every_n_quotes,
-            resume_from_checkpoint=True,
-            allow_empty_terminal_seal=(len(ordered_audits) > 1),
-        )
-        chained_results.append(res_h)
-        chained_wall_secs.append(time.monotonic() - t_seg)
+    if chained_workers > 1 and len(ordered_audits) > 1:
+        spec_dict = {
+            "symbol": spot_sym,
+            "base_asset": str(getattr(getattr(spot_instrument, "base_currency", None), "code", "BTC")),
+            "quote_asset": str(getattr(getattr(spot_instrument, "quote_currency", None), "code", "USDT")),
+            "tick_size": str(getattr(spot_instrument, "price_increment", "0.01")),
+            "step_size": str(getattr(spot_instrument, "size_increment", "0.00001")),
+            "min_notional": str(getattr(getattr(spot_instrument, "min_notional", None), "as_decimal", lambda: Decimal("5.0"))()),
+            "observe_time_utc_ns": int(getattr(spot_instrument, "ts_event", 1_795_700_000_000_000_000) or 1_795_700_000_000_000_000),
+            "min_quantity": str(getattr(spot_instrument, "min_quantity", "0.00001")),
+            "max_quantity": str(getattr(spot_instrument, "max_quantity", "9000.0")),
+            "trading_status": "TRADING",
+        }
+        worker_tasks = [
+            (
+                str(a_path),
+                str(work_dir / f"seg_{idx:04d}_{a_doc['hour_utc']}"),
+                trade_every_n_quotes,
+                len(ordered_audits) > 1,
+                spec_dict,
+            )
+            for idx, (a_doc, a_path, _a_sha) in enumerate(ordered_audits)
+        ]
+        with ProcessPoolExecutor(max_workers=min(int(chained_workers), len(worker_tasks))) as pool:
+            for res_h, wall_h in pool.map(_replay_hour_worker, worker_tasks):
+                chained_results.append(res_h)
+                chained_wall_secs.append(wall_h)
+    else:
+        for idx, (a_doc, a_path, _a_sha) in enumerate(ordered_audits):
+            t_seg = time.monotonic()
+            res_h = replay_sealed_hour(
+                a_path,
+                spot_instrument=spot_instrument,
+                work_dir=work_dir / f"seg_{idx:04d}_{a_doc['hour_utc']}",
+                trade_every_n_quotes=trade_every_n_quotes,
+                resume_from_checkpoint=True,
+                allow_empty_terminal_seal=(len(ordered_audits) > 1),
+            )
+            chained_results.append(res_h)
+            chained_wall_secs.append(time.monotonic() - t_seg)
 
     # Phase 2b: Bounded-memory streaming continuous replay (single BacktestEngine, one segment in RAM at a time)
     cont_gate = SynchronousRiskGate(config=cfg, store=cont_store)
@@ -1413,6 +1476,7 @@ def verify_soak_run(
     min_duration_secs: float | None = None,
     expected_run_id: str | None = None,
     trade_every_n_quotes: int | None = None,
+    chained_workers: int = 1,
 ) -> dict[str, Any]:
     """Strict soak verifier requiring pre-locked run_manifest.json, run_final_summary.json & full chain/replay pass."""
     sdir = Path(state_dir)
@@ -1461,6 +1525,7 @@ def verify_soak_run(
         require_complete_run=True,
         expected_manifest=manifest,
         expected_final_summary=final_summary,
+        chained_workers=chained_workers,
     )
 
     if replay_res["status"] == "MISMATCH":
@@ -1746,6 +1811,7 @@ __all__ = [
     "MANIFEST_SCHEMA_VERSION",
     "SandboxHourlyAuditStrategy",
     "SandboxHourlyAuditStrategyConfig",
+    "recalculate_soak_latency",
     "replay_sealed_hour",
     "replay_sealed_run",
     "reset_hourly_window_metrics",

@@ -18,17 +18,13 @@ if str(REPO_ROOT) not in sys.path:
 
 from bq_feed.events import Market  # noqa: E402
 from bq_feed.parity import compare_bidirectional_sequences  # noqa: E402
-from bq_nautilus.instruments import BmdInstrumentSpec  # noqa: E402
-from bq_nautilus.mnt4_sandbox import (  # noqa: E402
-    replay_sealed_hour,
-    replay_sealed_run,
-    run_sandbox_session,
-    verify_soak_run,
-)
+from bq_nautilus.mnt4_latency import recalculate_soak_latency  # noqa: E402
 from bq_nautilus.recorder import load_mcp_export_chunks, read_recorder_events  # noqa: E402
 
 
 def _default_btc_spot_instrument():
+    from bq_nautilus.instruments import BmdInstrumentSpec
+
     spec = BmdInstrumentSpec(
         market=Market.SPOT,
         symbol="BTCUSDT",
@@ -348,6 +344,16 @@ def main() -> None:
     p_verify.add_argument("--min-duration-secs", type=float, default=None)
     p_verify.add_argument("--expected-run-id", type=str, default=None)
     p_verify.add_argument("--trade-every-n-quotes", type=int, default=None)
+    p_verify.add_argument("--chained-workers", type=int, default=1)
+    p_verify.add_argument("--out", type=Path, default=None)
+
+    p_lat = sub.add_parser(
+        "recalculate-latency",
+        help="Exact full-event offline latency recalculation per hour, instrument, and full run (Doc 22 §6)",
+    )
+    p_lat.add_argument("--state-dir", type=Path, required=True)
+    p_lat.add_argument("--workers", type=int, default=1)
+    p_lat.add_argument("--out", type=Path, default=None)
 
     p_chk = sub.add_parser("cross-check-bmdr", help="Bidirectional ordered BBO cross-check against S-BMDR archive")
     p_chk.add_argument("--audit", type=Path, required=True)
@@ -358,6 +364,8 @@ def main() -> None:
 
     args = parser.parse_args()
     if args.cmd == "run":
+        from bq_nautilus.mnt4_sandbox import run_sandbox_session
+
         res = asyncio.run(
             run_sandbox_session(
                 state_dir=args.state_dir,
@@ -378,6 +386,8 @@ def main() -> None:
         if res.get("status") != "PASSED":
             raise SystemExit(1)
     elif args.cmd == "replay-hour":
+        from bq_nautilus.mnt4_sandbox import replay_sealed_hour
+
         res = replay_sealed_hour(
             args.audit,
             spot_instrument=_default_btc_spot_instrument(),
@@ -394,6 +404,8 @@ def main() -> None:
         ):
             raise SystemExit(1)
     elif args.cmd == "replay-run":
+        from bq_nautilus.mnt4_sandbox import replay_sealed_run
+
         audits = sorted(Path(args.state_dir).glob("audit_*.hour-audit.json"))
         res = replay_sealed_run(
             audits,
@@ -406,6 +418,8 @@ def main() -> None:
         if res.get("status") != "PASSED" or not res.get("continuous_vs_chained_exact_match"):
             raise SystemExit(1)
     elif args.cmd == "verify-soak":
+        from bq_nautilus.mnt4_sandbox import verify_soak_run
+
         res = verify_soak_run(
             args.state_dir,
             spot_instrument=_default_btc_spot_instrument(),
@@ -413,8 +427,25 @@ def main() -> None:
             min_duration_secs=args.min_duration_secs,
             expected_run_id=args.expected_run_id,
             trade_every_n_quotes=args.trade_every_n_quotes,
+            chained_workers=int(args.chained_workers),
         )
-        print(json.dumps(res, indent=2))
+        txt = json.dumps(res, indent=2)
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(txt + "\n", encoding="utf-8")
+        print(txt)
+        if res.get("status") != "PASSED":
+            raise SystemExit(1)
+    elif args.cmd == "recalculate-latency":
+        res = recalculate_soak_latency(
+            args.state_dir,
+            workers=int(args.workers),
+        )
+        txt = json.dumps(res, indent=2)
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(txt + "\n", encoding="utf-8")
+        print(txt)
         if res.get("status") != "PASSED":
             raise SystemExit(1)
     else:
