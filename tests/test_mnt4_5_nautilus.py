@@ -920,6 +920,19 @@ def test_frozen_instrument_spec_fill_profile_sensitivity_status_and_delayed_repo
         bad_fill3 = srv.call_tool("run_backtest", {"dataset_id": ds["dataset_id"], "experiment_id": exp["experiment_id"], "fill_profile": {"bar_execution": True}})
         assert bad_fill3["status"] == "BLOCKED" and bad_fill3["code"] == "UNSUPPORTED_FILL_PROFILE"
 
+        # 2b. Unsupported clock_profile parameters explicitly blocked on both validate_strategy and run_backtest
+        bad_clk1 = srv.call_tool("run_backtest", {"dataset_id": ds["dataset_id"], "experiment_id": exp["experiment_id"], "clock_profile": {"report_to_strategy_ns": 200_000_000}})
+        assert bad_clk1["status"] == "BLOCKED" and bad_clk1["code"] == "UNSUPPORTED_CLOCK_PROFILE"
+        assert "report_to_strategy_ns" in bad_clk1["unsupported_keys"]
+        bad_clk2 = srv.call_tool("validate_strategy", {"dataset_id": ds["dataset_id"], "experiment_id": exp["experiment_id"], "clock_profile": {"report_ns": -1}})
+        assert bad_clk2["status"] == "BLOCKED" and bad_clk2["code"] == "UNSUPPORTED_CLOCK_PROFILE"
+        bad_clk3 = srv.call_tool("run_backtest", {"dataset_id": ds["dataset_id"], "experiment_id": exp["experiment_id"], "clock_profile": "unknown_clock_preset"})
+        assert bad_clk3["status"] == "BLOCKED" and bad_clk3["code"] == "UNSUPPORTED_CLOCK_PROFILE"
+        ok_zero_clk = srv.call_tool("run_backtest", {"dataset_id": ds["dataset_id"], "experiment_id": exp["experiment_id"], "clock_profile": "zero_latency"})
+        assert ok_zero_clk["status"] == "PASSED"
+        assert ok_zero_clk["clock_profile_adopted"]["report_ns"] == 0
+        assert ok_zero_clk["clock_profile_adopted"]["submit_ns"] == 0
+
         # 3. Supported one_tick_slippage fill_profile actually alters fill price & sensitivity_sweep=False reports NOT_EVALUATED
         r_def = srv.call_tool("run_backtest", {"dataset_id": ds["dataset_id"], "experiment_id": exp["experiment_id"], "clock_profile": {"submit_ns": 0, "report_ns": 0}, "fill_profile": {"model": "default"}})
         r_slip = srv.call_tool("run_backtest", {"dataset_id": ds["dataset_id"], "experiment_id": exp["experiment_id"], "clock_profile": {"submit_ns": 0, "report_ns": 0}, "fill_profile": {"model": "one_tick_slippage", "additional_impact_ticks": 1}})

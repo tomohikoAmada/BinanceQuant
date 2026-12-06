@@ -1,5 +1,5 @@
 {
-  "aligned_digest": "d7bdf148163af6de4d8f91bb6ac9829cf0df239df06b3603cbcf6dc62fe26356",
+  "aligned_digest": "21cdc63b2006b0d99372731f57752d48b93c77a33c98013c571cee4ba480571d",
   "app_name": "BinanceResearchWorkbench",
   "endpoints_catalog": [
     {
@@ -4675,6 +4675,45 @@
             "type": "string"
           },
           "clock_profile": {
+            "additionalProperties": false,
+            "description": "Latency profile in nanoseconds: object with keys {feed_delay_ns, submit_ns, modify_ns, cancel_ns, report_ns} (non-negative integers), or preset string ('default', 'scenario-20261130-v1', 'recorder_receive_utc_ns', 'strategy_visible', 'zero_latency'). Unknown keys are rejected with UNSUPPORTED_CLOCK_PROFILE.",
+            "properties": {
+              "cancel_ns": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "feed_delay_ns": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "modify_ns": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "report_ns": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "submit_ns": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              }
+            },
             "type": [
               "object",
               "string"
@@ -4785,6 +4824,45 @@
             "type": "string"
           },
           "clock_profile": {
+            "additionalProperties": false,
+            "description": "Latency profile in nanoseconds: object with keys {feed_delay_ns, submit_ns, modify_ns, cancel_ns, report_ns} (non-negative integers), or preset string ('default', 'scenario-20261130-v1', 'recorder_receive_utc_ns', 'strategy_visible', 'zero_latency'). Unknown keys are rejected with UNSUPPORTED_CLOCK_PROFILE.",
+            "properties": {
+              "cancel_ns": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "feed_delay_ns": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "modify_ns": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "report_ns": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "submit_ns": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              }
+            },
             "type": [
               "object",
               "string"

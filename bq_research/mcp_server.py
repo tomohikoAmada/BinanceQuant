@@ -46,6 +46,25 @@ _BASE_OUTPUT_SCHEMA: dict[str, Any] = {
 }
 
 
+_CLOCK_PROFILE_SCHEMA: dict[str, Any] = {
+    "type": ["object", "string"],
+    "description": (
+        "Latency profile in nanoseconds: object with keys "
+        "{feed_delay_ns, submit_ns, modify_ns, cancel_ns, report_ns} (non-negative integers), "
+        "or preset string ('default', 'scenario-20261130-v1', 'recorder_receive_utc_ns', "
+        "'strategy_visible', 'zero_latency'). Unknown keys are rejected with UNSUPPORTED_CLOCK_PROFILE."
+    ),
+    "properties": {
+        "feed_delay_ns": {"type": ["integer", "string"], "minimum": 0},
+        "submit_ns": {"type": ["integer", "string"], "minimum": 0},
+        "modify_ns": {"type": ["integer", "string"], "minimum": 0},
+        "cancel_ns": {"type": ["integer", "string"], "minimum": 0},
+        "report_ns": {"type": ["integer", "string"], "minimum": 0},
+    },
+    "additionalProperties": False,
+}
+
+
 def _output_schema(extra_props: dict[str, Any]) -> dict[str, Any]:
     props = dict(_BASE_OUTPUT_SCHEMA["properties"])
     props.update(extra_props)
@@ -279,7 +298,7 @@ RESEARCH_TOOL_SPECS: list[dict[str, Any]] = [
                 "capability_profile": {"type": "string"},
                 "split_index": {"type": "integer"},
                 "declarative_source": {"type": "string"},
-                "clock_profile": {"type": ["object", "string"]},
+                "clock_profile": _CLOCK_PROFILE_SCHEMA,
                 "cost_profile": {"type": ["object", "string"]},
                 "fill_profile": {"type": ["object", "string"]},
                 "initial_state": {"type": "object"},
@@ -309,7 +328,7 @@ RESEARCH_TOOL_SPECS: list[dict[str, Any]] = [
                 "candidate_id": {"type": "string"},
                 "model_id": {"type": "string"},
                 "engine_lock": {"type": "string"},
-                "clock_profile": {"type": ["object", "string"]},
+                "clock_profile": _CLOCK_PROFILE_SCHEMA,
                 "cost_profile": {"type": ["object", "string"]},
                 "fill_profile": {"type": ["object", "string"]},
                 "initial_state": {"type": "object"},

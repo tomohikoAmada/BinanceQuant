@@ -111,6 +111,24 @@ SUPPORTED_FILL_PROFILE_KEYS: frozenset[str] = frozenset(
     }
 )
 SUPPORTED_FILL_MODELS: frozenset[str] = frozenset({"default", "best_price", "one_tick_slippage", "probabilistic"})
+SUPPORTED_CLOCK_PROFILE_KEYS: frozenset[str] = frozenset(
+    {
+        "feed_delay_ns",
+        "submit_ns",
+        "modify_ns",
+        "cancel_ns",
+        "report_ns",
+    }
+)
+SUPPORTED_CLOCK_PROFILE_STRINGS: frozenset[str] = frozenset(
+    {
+        "default",
+        "scenario-20261130-v1",
+        "recorder_receive_utc_ns",
+        "strategy_visible",
+        "zero_latency",
+    }
+)
 UNHEALTHY_STREAM_STATUSES: frozenset[str] = frozenset({"GAP", "STALE", "DEGRADED", "CLOSED", "STOPPED"})
 
 
@@ -254,6 +272,101 @@ def _parse_and_validate_fill_profile(
         "trade_execution": bool(raw.get("trade_execution", True)),
         "strict_instrument_specs": bool(raw.get("strict_instrument_specs", False)),
     }
+    return adopted, None
+
+
+def _parse_and_validate_clock_profile(
+    clock_profile: dict[str, Any] | str | None,
+    *,
+    order_lat_cfg: dict[str, Any],
+) -> tuple[dict[str, int] | None, dict[str, Any] | None]:
+    """Validate clock_profile strictly; return (adopted_delays_ns, error_block_dict)."""
+    defaults = {
+        "feed_delay_ns": 0,
+        "submit_ns": int(order_lat_cfg.get("submit", 20)) * 1_000_000,
+        "modify_ns": int(order_lat_cfg.get("modify", 20)) * 1_000_000,
+        "cancel_ns": int(order_lat_cfg.get("cancel", 20)) * 1_000_000,
+        "report_ns": int(order_lat_cfg.get("execution_report", 20)) * 1_000_000,
+    }
+    if clock_profile is None:
+        return defaults, None
+    if isinstance(clock_profile, str):
+        if clock_profile == "zero_latency":
+            return {k: 0 for k in defaults}, None
+        if clock_profile in SUPPORTED_CLOCK_PROFILE_STRINGS:
+            return defaults, None
+        return None, {
+            "status": "BLOCKED",
+            "code": "UNSUPPORTED_CLOCK_PROFILE",
+            "unsupported_value": clock_profile,
+            "supported_strings": sorted(SUPPORTED_CLOCK_PROFILE_STRINGS),
+            "supported_keys": sorted(SUPPORTED_CLOCK_PROFILE_KEYS),
+            "reason": (
+                f"Unsupported clock_profile string '{clock_profile}'; "
+                f"supported={sorted(SUPPORTED_CLOCK_PROFILE_STRINGS)}"
+            ),
+            "next_action": (
+                "Pass a supported clock_profile preset string or dict with keys "
+                f"{sorted(SUPPORTED_CLOCK_PROFILE_KEYS)}"
+            ),
+        }
+    if not isinstance(clock_profile, dict):
+        return None, {
+            "status": "BLOCKED",
+            "code": "UNSUPPORTED_CLOCK_PROFILE",
+            "supported_keys": sorted(SUPPORTED_CLOCK_PROFILE_KEYS),
+            "reason": f"clock_profile must be dict, string, or None; got {type(clock_profile).__name__}",
+            "next_action": f"Pass clock_profile dict with keys {sorted(SUPPORTED_CLOCK_PROFILE_KEYS)}",
+        }
+
+    unsupported_keys = sorted(set(clock_profile.keys()) - SUPPORTED_CLOCK_PROFILE_KEYS)
+    if unsupported_keys:
+        return None, {
+            "status": "BLOCKED",
+            "code": "UNSUPPORTED_CLOCK_PROFILE",
+            "unsupported_keys": unsupported_keys,
+            "supported_keys": sorted(SUPPORTED_CLOCK_PROFILE_KEYS),
+            "reason": f"Unsupported clock_profile parameter(s): {unsupported_keys}",
+            "next_action": (
+                "Remove unsupported clock_profile keys and use only canonical nanosecond keys: "
+                f"{sorted(SUPPORTED_CLOCK_PROFILE_KEYS)}"
+            ),
+        }
+
+    adopted = dict(defaults)
+    for key in sorted(SUPPORTED_CLOCK_PROFILE_KEYS):
+        if key not in clock_profile or clock_profile[key] is None:
+            continue
+        raw_val = clock_profile[key]
+        if isinstance(raw_val, bool):
+            return None, {
+                "status": "BLOCKED",
+                "code": "UNSUPPORTED_CLOCK_PROFILE",
+                "unsupported_value": {key: raw_val},
+                "reason": f"clock_profile.{key} must be a non-negative integer in nanoseconds, got boolean",
+                "next_action": f"Set clock_profile.{key} to a non-negative integer (nanoseconds)",
+            }
+        try:
+            parsed = int(raw_val)
+            if isinstance(raw_val, float) and not raw_val.is_integer():
+                raise ValueError("non-integer float")
+        except (TypeError, ValueError):
+            return None, {
+                "status": "BLOCKED",
+                "code": "UNSUPPORTED_CLOCK_PROFILE",
+                "unsupported_value": {key: raw_val},
+                "reason": f"clock_profile.{key} must be a non-negative integer in nanoseconds, got {raw_val!r}",
+                "next_action": f"Set clock_profile.{key} to a non-negative integer (nanoseconds)",
+            }
+        if parsed < 0:
+            return None, {
+                "status": "BLOCKED",
+                "code": "UNSUPPORTED_CLOCK_PROFILE",
+                "unsupported_value": {key: parsed},
+                "reason": f"clock_profile.{key} must be >= 0 ns, got {parsed}",
+                "next_action": f"Set clock_profile.{key} to a non-negative integer (nanoseconds)",
+            }
+        adopted[key] = parsed
     return adopted, None
 
 
@@ -1471,13 +1584,16 @@ def _resolve_execution_context(
     target_symbol = str(declared_syms[0])
 
     scenario = load_scenario_profile(cost_profile if isinstance(cost_profile, str) else "scenario-20261130-v1")
-    cp = clock_profile if isinstance(clock_profile, dict) else {}
     order_lat_cfg = scenario.get("order_latency", {}).get("baseline_ms", {})
-    feed_delay_ns = int(cp.get("feed_delay_ns", 0))
-    submit_ns = int(cp.get("submit_ns", int(order_lat_cfg.get("submit", 20)) * 1_000_000))
-    modify_ns = int(cp.get("modify_ns", int(order_lat_cfg.get("modify", 20)) * 1_000_000))
-    cancel_ns = int(cp.get("cancel_ns", int(order_lat_cfg.get("cancel", 20)) * 1_000_000))
-    report_ns = int(cp.get("report_ns", int(order_lat_cfg.get("execution_report", 20)) * 1_000_000))
+    adopted_clock, clock_err = _parse_and_validate_clock_profile(clock_profile, order_lat_cfg=order_lat_cfg)
+    if clock_err is not None:
+        return None, clock_err
+    assert adopted_clock is not None
+    feed_delay_ns = adopted_clock["feed_delay_ns"]
+    submit_ns = adopted_clock["submit_ns"]
+    modify_ns = adopted_clock["modify_ns"]
+    cancel_ns = adopted_clock["cancel_ns"]
+    report_ns = adopted_clock["report_ns"]
 
     visible_events, target_events, stream_meta = _prepare_visible_event_stream(
         events,

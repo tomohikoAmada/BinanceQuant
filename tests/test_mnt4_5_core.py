@@ -974,3 +974,54 @@ def test_doc22_strict_clock_partial_lineage_shared_ref_spec_timeline_and_attempt
         assert res_absent["code"] == "REVISION_NOT_FOUND"
 
 
+def test_clock_profile_strict_validation_and_schema_no_silent_ignore() -> None:
+    from bq_research.backtest_runner import SUPPORTED_CLOCK_PROFILE_KEYS, _parse_and_validate_clock_profile
+    from bq_research.mcp_server import RESEARCH_TOOL_SPECS
+
+    order_cfg = {"submit": 20, "modify": 20, "cancel": 20, "execution_report": 20}
+
+    # Unknown keys (such as report_to_strategy_ns) MUST be rejected, never silently ignored!
+    adopted, err = _parse_and_validate_clock_profile(
+        {"feed_to_strategy_ns": 0, "order_to_venue_ns": 20_000_000, "report_to_strategy_ns": 200_000_000},
+        order_lat_cfg=order_cfg,
+    )
+    assert adopted is None
+    assert err is not None and err["status"] == "BLOCKED" and err["code"] == "UNSUPPORTED_CLOCK_PROFILE"
+    assert sorted(err["unsupported_keys"]) == ["feed_to_strategy_ns", "order_to_venue_ns", "report_to_strategy_ns"]
+    assert set(err["supported_keys"]) == SUPPORTED_CLOCK_PROFILE_KEYS
+
+    # Negative, boolean, non-integer, and unknown string presets MUST be rejected
+    for bad in (
+        {"report_ns": -1},
+        {"report_ns": True},
+        {"report_ns": "not_an_int"},
+        {"report_ns": 1.5},
+        "mystery_preset",
+        12345,
+    ):
+        a2, e2 = _parse_and_validate_clock_profile(bad, order_lat_cfg=order_cfg)  # type: ignore[arg-type]
+        assert a2 is None and e2 is not None and e2["code"] == "UNSUPPORTED_CLOCK_PROFILE"
+
+    # Canonical keys (int or decimal string) & zero_latency preset MUST be adopted accurately
+    ok_map, err_ok = _parse_and_validate_clock_profile(
+        {"feed_delay_ns": "0", "submit_ns": 15_000_000, "report_ns": "200000000"},
+        order_lat_cfg=order_cfg,
+    )
+    assert err_ok is None and ok_map is not None
+    assert ok_map["feed_delay_ns"] == 0
+    assert ok_map["submit_ns"] == 15_000_000
+    assert ok_map["report_ns"] == 200_000_000
+    assert ok_map["modify_ns"] == 20_000_000
+
+    ok_zero, err_zero = _parse_and_validate_clock_profile("zero_latency", order_lat_cfg=order_cfg)
+    assert err_zero is None and ok_zero == {k: 0 for k in SUPPORTED_CLOCK_PROFILE_KEYS}
+
+    # Both validate_strategy and run_backtest MCP inputSchemas MUST expose canonical clock_profile keys
+    by_name = {s["name"]: s for s in RESEARCH_TOOL_SPECS}
+    for tool_name in ("validate_strategy", "run_backtest"):
+        cp_schema = by_name[tool_name]["inputSchema"]["properties"]["clock_profile"]
+        assert set(cp_schema["properties"].keys()) == SUPPORTED_CLOCK_PROFILE_KEYS
+        assert cp_schema["additionalProperties"] is False
+
+
+
