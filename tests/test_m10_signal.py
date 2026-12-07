@@ -91,7 +91,7 @@ step_size = "0.00001"
 min_notional = "10"
 filters_known = true
 initial_cash_quote = "10000"
-journal_path = "{journal_path}"
+journal_path = "{journal_path.as_posix()}"
 """,
         encoding="utf-8",
     )
@@ -266,5 +266,5 @@ def test_signal_runner_parity_with_backtest_watchdog_append_and_reconcile_guards
     assert Decimal(hand_summary.final_cash_quote) == Decimal("18.8990")
     assert reconcile_paper_journal(hand_j, hand_cfg).stage1_exact_replay_passed
     toml_f = tmp_path / "deploy.toml"
-    toml_f.write_text(f'market = "SPOT"\nsymbol = "BTCUSDT"\nstream = "book_ticker"\njournal_path = "{empty_j}"\n', encoding="utf-8")
+    toml_f.write_text(f'market = "SPOT"\nsymbol = "BTCUSDT"\nstream = "book_ticker"\njournal_path = "{empty_j.as_posix()}"\n', encoding="utf-8")
     assert cli_main(["reconcile", "--config", str(toml_f), "--journal", str(empty_j)]) == 1

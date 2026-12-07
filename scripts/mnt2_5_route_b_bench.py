@@ -11,7 +11,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import resource
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows does not ship POSIX resource module
+    resource = None  # type: ignore[assignment]
 import struct
 import sys
 import time
@@ -72,6 +75,8 @@ def _read_rss_mib() -> float:
         for line in proc_status.read_text(encoding="utf-8").splitlines():
             if line.startswith("VmRSS:"):
                 return int(line.split()[1]) / 1024.0
+    if resource is None:
+        return 0.0
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return rss / (1024.0 * 1024.0) if sys.platform == "darwin" else rss / 1024.0
 
@@ -663,7 +668,8 @@ async def _run_stage(
     gc.collect()
     gc.callbacks.append(_gc_cb)
     rss_start = _read_rss_mib()
-    ru_start = resource.getrusage(resource.RUSAGE_SELF)
+    ru_start = resource.getrusage(resource.RUSAGE_SELF) if resource is not None else None
+    cpu_proc_start = time.process_time()
     t0 = time.perf_counter()
     mon_task = asyncio.create_task(_loop_monitor())
     stop_task = asyncio.create_task(_stopper())
@@ -685,9 +691,12 @@ async def _run_stage(
                 await proc.wait()
 
     wall_s = max(1e-6, time.perf_counter() - t0)
-    ru_end = resource.getrusage(resource.RUSAGE_SELF)
+    ru_end = resource.getrusage(resource.RUSAGE_SELF) if resource is not None else None
     rss_end = _read_rss_mib()
-    cpu_s = (ru_end.ru_utime - ru_start.ru_utime) + (ru_end.ru_stime - ru_start.ru_stime)
+    if ru_start is not None and ru_end is not None:
+        cpu_s = (ru_end.ru_utime - ru_start.ru_utime) + (ru_end.ru_stime - ru_start.ru_stime)
+    else:
+        cpu_s = max(0.0, time.process_time() - cpu_proc_start)
     cpu_pct = (cpu_s / wall_s) * 100.0
 
     r2p = sorted(tel["rust_to_py_latencies_ms"])

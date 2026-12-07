@@ -22,6 +22,12 @@
       "sha256": "9ddfa22f71502d832eb0e0d88b9af3097ce4ca8ba586394964c9922c10b8678d",
       "url": "https://github.com/tomohikoAmada/nautilus_trader/releases/download/v2.0.0rc9-bmd2/nautilus_trader-2.0.0rc9%2Bbmd2-cp313-cp313-manylinux_2_39_x86_64.whl",
       "build_profile": "release (CARGO_PROFILE_RELEASE_LTO=thin)"
+    },
+    "win_amd64": {
+      "filename": "nautilus_trader-2.0.0rc9+bmd2-cp313-cp313-win_amd64.whl",
+      "sha256": "095d2940c6b05e08792b1d2d8f91c3ef4dbf552270f60a2cce66519b056d9ef9",
+      "url": "https://github.com/tomohikoAmada/nautilus_trader/releases/download/v2.0.0rc9-bmd2/nautilus_trader-2.0.0rc9%2Bbmd2-cp313-cp313-win_amd64.whl",
+      "build_profile": "release (maturin --locked --release; Cargo.toml lto=fat)"
     }
   }
 }

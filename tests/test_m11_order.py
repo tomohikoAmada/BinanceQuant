@@ -216,44 +216,47 @@ def test_hard_risk_guard_and_mainnet_safety_gate(tmp_path: Path) -> None:
 
 def test_ipc_live_boundary_and_windowed_streaming_reconcile(tmp_path: Path) -> None:
     """SignalRunner(mode='live') holds zero keys and dispatches intents to isolated BQOrder over UDS."""
-    db_path = tmp_path / "ipc.db"
-    with TemporaryDirectory(dir="/tmp") as short_dir:
-        sock_path = Path(short_dir) / "bq.sock"
-        ex = FakeSpotExchange(fill_price=Decimal("50000"))
-        ledger = OrderLedger(db_path)
-        guard = OrderExecutionGuard(ledger=ledger, risk_guard=HardRiskGuard(HardRiskLimits()), exchange=ex)
-        server = OrderIpcServer(sock_path, guard, default_ref_price=Decimal("50000"))
-        server.start()
-        try:
-            client = OrderIpcClient(sock_path, default_ref_price=Decimal("50000"))
-            cfg = DeployConfig(order_qty=Decimal("0.01"), max_pos_qty=Decimal("0.05"))
-            runner = SignalRunner(cfg, mode="live", intent_sink=client)
+    import socketserver
 
-            t0 = 1_800_000_000_000_000_000
-            events = [
-                BookTickerEvent(
-                    venue="BINANCE",
-                    market=Market.SPOT,
-                    symbol="BTCUSDT",
-                    update_id=100 + i,
-                    best_bid_price=Decimal("50000"),
-                    best_bid_quantity=Decimal("8"),
-                    best_ask_price=Decimal("50001"),
-                    best_ask_quantity=Decimal("1"),
-                    receive_time_utc_ns=t0 + i * 1_000_000,
-                    delivery_seq=i + 1,
-                    source="gateway_grpc",
-                )
-                for i in range(4)
-            ]
-            summary = runner.run_events(events)
-            assert summary.intents_emitted >= 1
-            assert len(client.last_responses) == summary.intents_emitted
-            assert all(resp["ok"] for resp in client.last_responses)
-            assert ex.submit_wire_calls == summary.intents_emitted
-        finally:
-            server.stop()
-            ledger.close()
+    db_path = tmp_path / "ipc.db"
+    if hasattr(socketserver, "UnixStreamServer"):
+        with TemporaryDirectory(dir="/tmp") as short_dir:
+            sock_path = Path(short_dir) / "bq.sock"
+            ex = FakeSpotExchange(fill_price=Decimal("50000"))
+            ledger = OrderLedger(db_path)
+            guard = OrderExecutionGuard(ledger=ledger, risk_guard=HardRiskGuard(HardRiskLimits()), exchange=ex)
+            server = OrderIpcServer(sock_path, guard, default_ref_price=Decimal("50000"))
+            server.start()
+            try:
+                client = OrderIpcClient(sock_path, default_ref_price=Decimal("50000"))
+                cfg = DeployConfig(order_qty=Decimal("0.01"), max_pos_qty=Decimal("0.05"))
+                runner = SignalRunner(cfg, mode="live", intent_sink=client)
+
+                t0 = 1_800_000_000_000_000_000
+                events = [
+                    BookTickerEvent(
+                        venue="BINANCE",
+                        market=Market.SPOT,
+                        symbol="BTCUSDT",
+                        update_id=100 + i,
+                        best_bid_price=Decimal("50000"),
+                        best_bid_quantity=Decimal("8"),
+                        best_ask_price=Decimal("50001"),
+                        best_ask_quantity=Decimal("1"),
+                        receive_time_utc_ns=t0 + i * 1_000_000,
+                        delivery_seq=i + 1,
+                        source="gateway_grpc",
+                    )
+                    for i in range(4)
+                ]
+                summary = runner.run_events(events)
+                assert summary.intents_emitted >= 1
+                assert len(client.last_responses) == summary.intents_emitted
+                assert all(resp["ok"] for resp in client.last_responses)
+                assert ex.submit_wire_calls == summary.intents_emitted
+            finally:
+                server.stop()
+                ledger.close()
 
     # Verify streaming windowed reconcile on paper journal
     jpath = tmp_path / "win.jsonl"
