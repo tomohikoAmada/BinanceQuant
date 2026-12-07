@@ -90,16 +90,30 @@ def test_workbench_m_nt4_6_no_synthetic_production_code_and_aligned_actions() ->
 
     sqlite_rs = (repo_root / "workbench" / "src-tauri" / "src" / "sqlite_index.rs").read_text(encoding="utf-8")
     lib_rs = (repo_root / "workbench" / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
-    api_ts = (repo_root / "workbench" / "src" / "api.ts").read_text(encoding="utf-8")
+    commands_ts = (repo_root / "workbench" / "src" / "tauri" / "commands.ts").read_text(encoding="utf-8")
     assert "seed_synthetic_or_file_ticks" not in sqlite_rs
     assert "run_perf_benchmark_1m" not in lib_rs
     assert "rebuild_tick_index" not in lib_rs
-    assert "browser_preview_stub" not in api_ts
-    assert "Math.sin(" not in api_ts
+    assert "browser_preview_stub" not in commands_ts
+    assert "Math.sin(" not in commands_ts
+    # M-WB5 cleanup: legacy innerHTML main.ts & 700-line TS fake SQLite api.ts removed
+    assert not (repo_root / "workbench" / "src" / "main.ts").exists()
+    assert not (repo_root / "workbench" / "src" / "api.ts").exists()
+    assert (repo_root / "workbench" / "src" / "main.tsx").is_file()
     assert (repo_root / "workbench" / "src-tauri" / "src" / "bin" / "workbench_bench.rs").is_file()
     assert (repo_root / "workbench" / "THIRD_PARTY_NOTICES.md").is_file()
     pkg = json.loads((repo_root / "workbench" / "package.json").read_text(encoding="utf-8"))
     assert pkg["dependencies"]["lightweight-charts"] == "5.3.0"
+    assert "react" in pkg["dependencies"]
+
+    # M-WB4/5 gate: all 23 aligned tools MUST be registered in toolRegistry.ts and ZERO calls to nonexistent list_jobs
+    registry_ts = (repo_root / "workbench" / "src" / "registry" / "toolRegistry.ts").read_text(encoding="utf-8")
+    for entry in manifest["tools"]:
+        assert f'tool: "{entry["tool"]}"' in registry_ts, f"Missing UI registry entry for {entry['tool']}"
+    for tsx_file in (repo_root / "workbench" / "src").rglob("*.ts*"):
+        if "__tests__" in tsx_file.parts:
+            continue
+        assert '"list_jobs"' not in tsx_file.read_text(encoding="utf-8"), f"Nonexistent list_jobs referenced in {tsx_file}"
 
 
 def test_research_job_cancel_state_machine_and_background_execution(tmp_path: Path) -> None:
@@ -181,19 +195,10 @@ def test_doc21_workbench_contracts_and_archive_batch_exporter(tmp_path: Path) ->
     import pytest
 
     repo_root = Path(__file__).resolve().parents[1]
-    main_ts = (repo_root / "workbench" / "src" / "main.ts").read_text(encoding="utf-8")
-    # 1. Estimate contract + immutable revision locking + stale-request protection
-    assert "nestedEst?.revision_id" in main_ts
-    assert "previewRequestSeq" in main_ts
-    assert "lockedArgs.revision_id = resolvedRevisionId" in main_ts
-    assert "startArchiveIndexTask" in main_ts
-    # 2. Desktop freeze button MUST NOT send disallowed as_of_utc_ns or unknown exchange_event_utc_ns
-    assert "as_of_utc_ns" not in main_ts
-    assert "exchange_event_utc_ns" not in main_ts
-    assert "exchange_event_diagnostic" in main_ts
-    assert "source_id: state.dataRoot" in main_ts
-    # 3. L2 long-window pagination reaches tail beyond hardcoded 5,000 / 2,000 caps
-    assert "offset," in main_ts and "offset: l2Offset" in main_ts
+    # M-WB0 0.3: Frontend behavior contracts (revision lock, previewRequestSeq, freeze payload,
+    # L2 pagination offset) are verified by Vitest behavioral tests in workbench/src/__tests__/invariants.test.tsx!
+    assert (repo_root / "workbench" / "src" / "__tests__" / "invariants.test.tsx").is_file()
+    assert (repo_root / "workbench" / "e2e" / "workbench.spec.ts").is_file()
 
     sqlite_rs = (repo_root / "workbench" / "src-tauri" / "src" / "sqlite_index.rs").read_text(encoding="utf-8")
     assert 'INDEX_SCHEMA_VERSION: &str = "4"' in sqlite_rs
@@ -368,11 +373,9 @@ def test_doc22_l2_bridge_revision_strictness_and_streaming_cancel(tmp_path: Path
     )
 
     repo_root = Path(__file__).resolve().parents[1]
-    main_ts = (repo_root / "workbench" / "src" / "main.ts").read_text(encoding="utf-8")
     lib_rs = (repo_root / "workbench" / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
-    assert "jobObj.spec" in main_ts
-    assert "禁止静默回退当前表单参数" in main_ts
-    assert "estimated_manifest_bytes" in main_ts
+    # M-WB0 0.3: Persisted JobSpec & estimated_manifest_bytes frontend contracts verified via Vitest behavior suite
+    assert (repo_root / "workbench" / "src" / "__tests__" / "invariants.test.tsx").is_file()
     assert "--stream-progress" in lib_rs
     assert "import_streaming_files_cancellable" in lib_rs
     assert "child.kill()" in lib_rs

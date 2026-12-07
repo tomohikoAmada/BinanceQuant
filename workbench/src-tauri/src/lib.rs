@@ -11,8 +11,9 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
-use tauri::{Manager, State};
+use std::time::{Duration, Instant};
+use tauri::ipc::Channel;
+use tauri::{Emitter, Manager, State};
 
 use bench_suite::{BenchmarkReport, SuiteCatalogEntry};
 use directory_adapter::{DataRootInspection, ExportedFileSummary, ResearchWorkspaceInspection};
@@ -20,7 +21,8 @@ use mcp_client::{unwrap_mcp_tool_result, McpEndpointConfig, McpManager};
 use sqlite_index::{
     default_app_cache_dir, resolve_partitioned_index_path, ChartWindowResponse, ClockMode,
     IndexImportSummary, IndexInventory, L2AsOfResponse, L2FramesResponse, LiquidationsResponse,
-    RecentTradesResponse, TradeAnalyticsResponse, TradeKlinesResponse,
+    RecentTradesResponse, SymbolSpecResponse, TimelineResponse, TradeAnalyticsResponse,
+    TradeKlinesResponse,
 };
 use task_manager::{BackgroundTaskSnapshot, TaskManager};
 
@@ -1161,12 +1163,550 @@ fn mcp_disconnect(manager: State<'_, Arc<McpManager>>, server: String) -> bool {
     manager.disconnect(&server)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketSnapshotResponse {
+    pub status: String,
+    pub clock_mode: String,
+    pub market: String,
+    pub symbol: String,
+    pub visible_cutoff_ns: Option<String>,
+    pub klines: TradeKlinesResponse,
+    pub quotes: ChartWindowResponse,
+    pub analytics: TradeAnalyticsResponse,
+    pub recent_trades: RecentTradesResponse,
+    pub l2_as_of: L2AsOfResponse,
+    pub liquidations: LiquidationsResponse,
+    pub query_ms: f64,
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn query_timeline(
+    data_root: String,
+    revision_id: Option<String>,
+    market: String,
+    symbol: String,
+    start_ns: Option<String>,
+    end_ns: Option<String>,
+    clock_mode: Option<String>,
+    track: Option<String>,
+    step_index: Option<usize>,
+    target_ts_ns: Option<String>,
+    max_samples: Option<usize>,
+) -> Result<TimelineResponse, String> {
+    tokio::task::spawn_blocking(move || {
+        let idx_path = resolve_partitioned_index_path(
+            &default_app_cache_dir(),
+            Path::new(&data_root),
+            revision_id.as_deref(),
+        );
+        let s_ns = start_ns.and_then(|s| s.parse::<i64>().ok());
+        let e_ns = end_ns.and_then(|s| s.parse::<i64>().ok());
+        let tgt_ns = target_ts_ns.and_then(|s| s.parse::<i64>().ok());
+        sqlite_index::query_timeline(
+            &idx_path,
+            &market,
+            &symbol,
+            s_ns,
+            e_ns,
+            ClockMode::parse(clock_mode.as_deref()),
+            track.as_deref().unwrap_or("trade_klines"),
+            step_index,
+            tgt_ns,
+            max_samples.unwrap_or(300),
+        )
+    })
+    .await
+    .map_err(|e| format!("timeline query panic: {e}"))?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn query_market_snapshot(
+    data_root: String,
+    revision_id: Option<String>,
+    market: String,
+    symbol: String,
+    interval_ns: Option<String>,
+    start_ns: Option<String>,
+    end_ns: Option<String>,
+    clock_mode: Option<String>,
+    visible_cutoff_ns: Option<String>,
+    max_points: Option<usize>,
+    recent_limit: Option<usize>,
+    l2_max_age_ns: Option<String>,
+) -> Result<MarketSnapshotResponse, String> {
+    tokio::task::spawn_blocking(move || {
+        let t0 = Instant::now();
+        let idx_path = resolve_partitioned_index_path(
+            &default_app_cache_dir(),
+            Path::new(&data_root),
+            revision_id.as_deref(),
+        );
+        let bar_ns = interval_ns
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(60_000_000_000);
+        let s_ns = start_ns.and_then(|s| s.parse::<i64>().ok());
+        let e_ns = end_ns.and_then(|s| s.parse::<i64>().ok());
+        let cut_ns = visible_cutoff_ns.and_then(|s| s.parse::<i64>().ok());
+        let mode = ClockMode::parse(clock_mode.as_deref());
+
+        let klines = sqlite_index::query_trade_klines(
+            &idx_path, &market, &symbol, bar_ns, s_ns, e_ns, mode, cut_ns,
+        )?;
+        let quotes = sqlite_index::query_chart_window(
+            &idx_path,
+            &market,
+            &symbol,
+            s_ns,
+            e_ns,
+            max_points.unwrap_or(400),
+            mode,
+            cut_ns,
+        )?;
+        let analytics = sqlite_index::query_trade_analytics(
+            &idx_path,
+            &market,
+            &symbol,
+            s_ns,
+            e_ns,
+            mode,
+            cut_ns,
+            100_000.0,
+        )?;
+        let recent_trades = sqlite_index::query_recent_trades(
+            &idx_path,
+            &market,
+            &symbol,
+            mode,
+            cut_ns,
+            recent_limit.unwrap_or(30),
+        )?;
+        let l2_cursor = cut_ns
+            .or(e_ns)
+            .or_else(|| klines.t1_ns.parse::<i64>().ok().filter(|v| *v > 0))
+            .unwrap_or(i64::MAX / 2);
+        let max_age = l2_max_age_ns
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(30_000_000_000);
+        let l2_as_of =
+            sqlite_index::query_l2_as_of(&idx_path, &market, &symbol, mode, l2_cursor, max_age)?;
+        let liquidations = sqlite_index::query_liquidations(
+            &idx_path,
+            &market,
+            Some(&symbol),
+            s_ns,
+            e_ns,
+            mode,
+            cut_ns,
+            50,
+        )?;
+
+        Ok(MarketSnapshotResponse {
+            status: if klines.status == "OK" || quotes.status == "OK" || l2_as_of.status == "OK" {
+                "OK".to_string()
+            } else {
+                "EMPTY".to_string()
+            },
+            clock_mode: mode.as_str().to_string(),
+            market: klines.market.clone(),
+            symbol: klines.symbol.clone(),
+            visible_cutoff_ns: cut_ns.map(|v| v.to_string()),
+            klines,
+            quotes,
+            analytics,
+            recent_trades,
+            l2_as_of,
+            liquidations,
+            query_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    })
+    .await
+    .map_err(|e| format!("market snapshot panic: {e}"))?
+}
+
+#[tauri::command]
+async fn get_symbol_spec(
+    data_root: String,
+    revision_id: Option<String>,
+    market: String,
+    symbol: String,
+) -> Result<SymbolSpecResponse, String> {
+    tokio::task::spawn_blocking(move || {
+        let idx_path = resolve_partitioned_index_path(
+            &default_app_cache_dir(),
+            Path::new(&data_root),
+            revision_id.as_deref(),
+        );
+        sqlite_index::get_symbol_spec(&idx_path, &market, &symbol)
+    })
+    .await
+    .map_err(|e| format!("symbol spec panic: {e}"))
+}
+
+#[tauri::command]
+fn subscribe_tasks(
+    tasks: State<'_, TaskManager>,
+    on_event: Channel<BackgroundTaskSnapshot>,
+) -> Vec<BackgroundTaskSnapshot> {
+    let initial = tasks.list_tasks();
+    let ch = Arc::new(on_event);
+    tasks.add_listener(Arc::new(move |snap: &BackgroundTaskSnapshot| {
+        let _ = ch.send(snap.clone());
+    }));
+    initial
+}
+
+/// Unified Rust-side external job poller (M-WB3 3.5 / WD5): queries Recorder `jobs` and
+/// tracked Research `get_job` IDs and upserts deltas into TaskManager so the frontend
+/// receives monotonic push updates without hammering MCP on an 800ms timer.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn poll_external_jobs_once(
+    manager: State<'_, Arc<McpManager>>,
+    tasks: State<'_, TaskManager>,
+    recorder_bin: String,
+    data_root: String,
+    offline: bool,
+    python_bin: Option<String>,
+    research_script: Option<String>,
+    workspace_root: Option<String>,
+    research_job_ids: Option<Vec<String>>,
+) -> Result<serde_json::Value, String> {
+    let mgr = manager.inner().clone();
+    let tm = tasks.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let mut recorder_jobs = Vec::new();
+        let mut rec_env = HashMap::new();
+        rec_env.insert("BINANCE_MCP_DATA_DIR".to_string(), data_root.clone());
+        let rec_cfg = McpEndpointConfig {
+            command: recorder_bin,
+            args: vec!["serve".to_string()],
+            env: rec_env,
+        };
+        if let Ok((res, _)) = mgr.call_rpc_with_provenance(
+            "recorder",
+            &rec_cfg,
+            "tools/call",
+            serde_json::json!({
+                "name": "manage_local_cache",
+                "arguments": { "action": "jobs", "offline": offline }
+            }),
+        ) {
+            if let Ok(unwrapped) = unwrap_mcp_tool_result("manage_local_cache", res) {
+                if let Some(arr) = unwrapped.get("jobs").and_then(|v| v.as_array()) {
+                    for j in arr {
+                        recorder_jobs.push(j.clone());
+                        let jid = j
+                            .get("job_id")
+                            .or_else(|| j.get("id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        if jid.is_empty() {
+                            continue;
+                        }
+                        let st_raw = j
+                            .get("state")
+                            .or_else(|| j.get("status"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_ascii_lowercase();
+                        let state = match st_raw.as_str() {
+                            "completed" | "succeeded" => "completed",
+                            "cancelled" | "canceled" => "canceled",
+                            "failed" => "failed",
+                            "running" | "in_progress" => "running",
+                            "queued" => "queued",
+                            _ => "running",
+                        };
+                        let completed_items =
+                            j.get("completed_items").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let total_items = j.get("total_items").and_then(|v| v.as_u64());
+                        let scope = j
+                            .get("spec")
+                            .and_then(|s| {
+                                let m = s.get("market")?.as_str()?;
+                                let syms = s
+                                    .get("symbols")?
+                                    .as_array()?
+                                    .iter()
+                                    .filter_map(|x| x.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                Some(format!("{} {}", m.to_uppercase(), syms))
+                            })
+                            .unwrap_or_else(|| jid.to_string());
+                        tm.upsert_external_task(BackgroundTaskSnapshot {
+                            id: format!("rec-{jid}"),
+                            provider: "recorder_mcp".to_string(),
+                            provider_job_id: Some(jid.to_string()),
+                            operation: "归档下载".to_string(),
+                            scope,
+                            sequence: 1,
+                            stage: match state {
+                                "completed" => "下载并校验完成".to_string(),
+                                "canceled" => "已取消".to_string(),
+                                "failed" => "下载失败".to_string(),
+                                _ => "下载中".to_string(),
+                            },
+                            state: state.to_string(),
+                            completed: completed_items,
+                            total: total_items,
+                            unit: "对象".to_string(),
+                            started_at_ms: 0,
+                            updated_at_ms: 0,
+                            error: j
+                                .get("last_error")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string()),
+                            result_ref: Some(j.clone()),
+                            cancel_capability: "remote_cancel".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut research_jobs = Vec::new();
+        if let (Some(py), Some(script), Some(ws), Some(ids)) =
+            (python_bin, research_script, workspace_root, research_job_ids)
+        {
+            if !ids.is_empty() {
+                let mut res_env = HashMap::new();
+                res_env.insert("BQ_RESEARCH_WORKSPACE".to_string(), ws.clone());
+                res_env.insert("BINANCE_MCP_DATA_DIR".to_string(), data_root.clone());
+                let res_cfg = McpEndpointConfig {
+                    command: py,
+                    args: vec![script, "--workspace".to_string(), ws],
+                    env: res_env,
+                };
+                for jid in ids.into_iter().take(20) {
+                    if let Ok((res, _)) = mgr.call_rpc_with_provenance(
+                        "research",
+                        &res_cfg,
+                        "tools/call",
+                        serde_json::json!({
+                            "name": "get_job",
+                            "arguments": { "job_id": jid }
+                        }),
+                    ) {
+                        if let Ok(unwrapped) = unwrap_mcp_tool_result("get_job", res) {
+                            let job_obj = unwrapped.get("job").unwrap_or(&unwrapped);
+                            research_jobs.push(job_obj.clone());
+                            let st_raw = job_obj
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unknown")
+                                .to_ascii_lowercase();
+                            let state = match st_raw.as_str() {
+                                "succeeded" | "completed" => "completed",
+                                "canceled" | "cancelled" => "canceled",
+                                "cancel_requested" => "cancel_requested",
+                                "failed" => "failed",
+                                "queued" => "queued",
+                                _ => "running",
+                            };
+                            let tool_name = job_obj
+                                .get("tool_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("research_job");
+                            tm.upsert_external_task(BackgroundTaskSnapshot {
+                                id: format!("res-{jid}"),
+                                provider: "research_mcp".to_string(),
+                                provider_job_id: Some(jid.clone()),
+                                operation: format!("研究作业 · {tool_name}"),
+                                scope: jid.clone(),
+                                sequence: 1,
+                                stage: match state {
+                                    "completed" => "研究作业已完成".to_string(),
+                                    "cancel_requested" => "正在停止…".to_string(),
+                                    "canceled" => "已停止".to_string(),
+                                    "failed" => "执行失败".to_string(),
+                                    _ => "执行中".to_string(),
+                                },
+                                state: state.to_string(),
+                                completed: if state == "completed" { 1 } else { 0 },
+                                total: Some(1),
+                                unit: "步".to_string(),
+                                started_at_ms: 0,
+                                updated_at_ms: 0,
+                                error: job_obj
+                                    .get("error_message")
+                                    .or_else(|| job_obj.get("error_code"))
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string()),
+                                result_ref: Some(job_obj.clone()),
+                                cancel_capability: "remote_cancel".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(serde_json::json!({
+            "recorder_jobs": recorder_jobs,
+            "research_jobs": research_jobs,
+            "tasks": tm.list_tasks(),
+        }))
+    })
+    .await
+    .map_err(|e| format!("external job poller panic: {e}"))?
+}
+
+/// Checks Memo #6 safety gate (2026-12-07): large windows (>6h), >500 MiB downloads, or `diff_depth`
+/// MUST NOT trigger silent automatic full-archive SQLite indexing without explicit user confirmation.
+pub fn evaluate_auto_index_safety(
+    streams: &[String],
+    estimated_download_bytes: u64,
+    start_utc_ns: Option<&str>,
+    end_utc_ns: Option<&str>,
+) -> Result<(), String> {
+    if streams
+        .iter()
+        .any(|s| s.trim().eq_ignore_ascii_case("diff_depth"))
+    {
+        return Err(
+            "安全保护（05 第 6 条备忘）：包含 diff_depth 的任务禁止自动全量建索引，请先完成下载后再按目标子窗手动确认建索引。"
+                .to_string(),
+        );
+    }
+    if estimated_download_bytes > 524_288_000 {
+        return Err(format!(
+            "安全保护（05 第 6 条备忘）：预计下载 {} MiB 超过 500 MiB 自动建索引上限，请下载后按需手动建索引。",
+            estimated_download_bytes / (1024 * 1024)
+        ));
+    }
+    if let (Some(s_str), Some(e_str)) = (start_utc_ns, end_utc_ns) {
+        if let (Ok(s), Ok(e)) = (s_str.parse::<i64>(), e_str.parse::<i64>()) {
+            if e > s && (e - s) > 6 * 3600 * 1_000_000_000i64 {
+                return Err(
+                    "安全保护（05 第 6 条备忘）：超过 6 小时的长窗下载禁止默认自动建索引，请下载完成后按需分窗手动建索引。"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Composite download pipeline command (M-WB3 3.3): submits locked-revision prefetch and tracks
+/// stage transitions (`下载中 → 校验归档 → 可打开`). `auto_index` defaults to `false` and obeys
+/// the Memo #6 safety gate when enabled.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn start_download_pipeline(
+    manager: State<'_, Arc<McpManager>>,
+    tasks: State<'_, TaskManager>,
+    recorder_bin: String,
+    data_root: String,
+    prefetch_arguments: serde_json::Value,
+    streams: Vec<String>,
+    estimated_download_bytes: Option<u64>,
+    start_utc_ns: Option<String>,
+    end_utc_ns: Option<String>,
+    auto_index: Option<bool>,
+) -> Result<BackgroundTaskSnapshot, String> {
+    let want_auto_index = auto_index.unwrap_or(false);
+    if want_auto_index {
+        evaluate_auto_index_safety(
+            &streams,
+            estimated_download_bytes.unwrap_or(0),
+            start_utc_ns.as_deref(),
+            end_utc_ns.as_deref(),
+        )?;
+    }
+    let scope = format!(
+        "{} {} [{}]",
+        prefetch_arguments
+            .get("market")
+            .and_then(|v| v.as_str())
+            .unwrap_or("usdm")
+            .to_uppercase(),
+        prefetch_arguments
+            .get("symbols")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .unwrap_or("BTCUSDT"),
+        streams.join(",")
+    );
+    let (snap, _token) = tasks.create_task(
+        "recorder_mcp",
+        "下载流水线",
+        &scope,
+        "阶段",
+        Some(if want_auto_index { 3 } else { 2 }),
+        "remote_cancel",
+    );
+    let tid = snap.id.clone();
+    let mgr = manager.inner().clone();
+    let tm = tasks.inner().clone();
+
+    tokio::task::spawn_blocking(move || {
+        tm.update_progress(&tid, "提交锁定修订下载任务…", 0, None);
+        let mut env = HashMap::new();
+        env.insert("BINANCE_MCP_DATA_DIR".to_string(), data_root.clone());
+        let cfg = McpEndpointConfig {
+            command: recorder_bin,
+            args: vec!["serve".to_string()],
+            env,
+        };
+        match mgr.call_rpc_with_provenance(
+            "recorder",
+            &cfg,
+            "tools/call",
+            serde_json::json!({
+                "name": "manage_local_cache",
+                "arguments": prefetch_arguments
+            }),
+        ) {
+            Ok((res, _)) => match unwrap_mcp_tool_result("manage_local_cache", res) {
+                Ok(unwrapped) => {
+                    let jid = unwrapped
+                        .get("job")
+                        .and_then(|j| j.get("job_id").or_else(|| j.get("id")))
+                        .or_else(|| unwrapped.get("job_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !jid.is_empty() {
+                        tm.set_provider_job_id(&tid, jid.clone());
+                    }
+                    tm.finish_ok(
+                        &tid,
+                        "已提交下载任务（可在任务抽屉跟踪并在完成后安全确认建索引）",
+                        unwrapped,
+                    );
+                }
+                Err(e) => tm.finish_failed(&tid, e),
+            },
+            Err(e) => tm.finish_failed(&tid, e),
+        }
+    });
+
+    Ok(snap)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let task_store_path = default_app_cache_dir().join("tasks_state.json");
+    let task_mgr = TaskManager::with_storage(task_store_path);
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_store::Builder::default().build())
         .manage(Arc::new(McpManager::default()))
-        .manage(TaskManager::default())
+        .manage(task_mgr.clone())
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            task_mgr.add_listener(Arc::new(move |snap: &BackgroundTaskSnapshot| {
+                let _ = handle.emit("workbench://task-update", snap);
+            }));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_initial_config,
             diagnose_toolchain,
@@ -1183,13 +1723,19 @@ pub fn run() {
             query_trade_analytics,
             query_liquidations,
             query_recent_trades,
+            query_timeline,
+            query_market_snapshot,
+            get_symbol_spec,
             list_benchmark_suites,
             run_isolated_benchmark,
             start_import_task,
             start_archive_index_task,
             start_scan_task,
+            start_download_pipeline,
             get_background_tasks,
             cancel_background_task,
+            subscribe_tasks,
+            poll_external_jobs_once,
             mcp_call_tool,
             mcp_list_tools,
             mcp_disconnect,
@@ -2126,6 +2672,83 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM quote_events", [], |r| r.get(0))
             .unwrap();
         assert_eq!(quote_cnt, 1, "canceled streaming build MUST preserve original live DB");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_mwb_timeline_symbol_spec_task_persistence_and_memo6_safety_gate() {
+        let root = tmp_dir("wb_mwb_backend");
+        let db = root.join("mwb.sqlite3");
+
+        // 1. Ingest 2 trades at 14:24:00.100 and 14:24:00.500
+        let sample = root.join("trades.jsonl");
+        fs::write(
+            &sample,
+            concat!(
+                "{\"event_type\":\"AggTradeEvent\",\"market\":\"USD_M\",\"symbol\":\"BTCUSDT\",\"agg_trade_id\":\"1\",\"price\":\"65349.10\",\"qty\":\"0.500\",\"buyer_is_maker\":false,\"receive_time_utc_ns\":1794752640100000000,\"exchange_event_time_utc_ns\":1794752640050000000}\n",
+                "{\"event_type\":\"AggTradeEvent\",\"market\":\"USD_M\",\"symbol\":\"BTCUSDT\",\"agg_trade_id\":\"2\",\"price\":\"65378.50\",\"qty\":\"0.250\",\"buyer_is_maker\":true,\"receive_time_utc_ns\":1794752640500000000,\"exchange_event_time_utc_ns\":1794752640450000000}\n"
+            ),
+        )
+        .unwrap();
+        let imp = sqlite_index::import_real_files_atomic(&db, &[sample], None, None, false).unwrap();
+        assert_eq!(imp.status, "OK");
+        assert_eq!(imp.trades_inserted, 2);
+
+        // 2. query_timeline resolves count, step index -> ts, and ts -> step index without loading all rows
+        let tl = sqlite_index::query_timeline(
+            &db,
+            "usdm",
+            "BTCUSDT",
+            None,
+            None,
+            ClockMode::StrategyVisible,
+            "trade_klines",
+            Some(1),
+            None,
+            64,
+        )
+        .unwrap();
+        assert_eq!(tl.status, "OK");
+        assert_eq!(tl.total_steps, 2);
+        assert_eq!(tl.resolved_step_index, Some(1));
+        assert_eq!(tl.resolved_ts_ns.as_deref(), Some("1794752640500000000"));
+
+        // 3. get_symbol_spec returns exact tick/step precision for BTCUSDT and PEPEUSDT
+        let btc = sqlite_index::get_symbol_spec(&db, "usdm", "BTCUSDT");
+        assert_eq!(btc.tick_size, "0.1");
+        assert_eq!(btc.price_precision, 1);
+        assert_eq!(btc.source, "known_exchange_spec");
+        let pepe = sqlite_index::get_symbol_spec(&db, "spot", "PEPEUSDT");
+        assert_eq!(pepe.price_precision, 8);
+
+        // 4. TaskManager persistence marks in-flight tasks `interrupted` after restart
+        let state_path = root.join("tasks_state.json");
+        let tm1 = TaskManager::with_storage(state_path.clone());
+        let (t_run, _) = tm1.create_task("local_rust", "建索引", "BTCUSDT", "批", Some(10), "cooperative");
+        tm1.update_progress(&t_run.id, "写入中", 3, Some(10));
+        let tm2 = TaskManager::with_storage(state_path.clone());
+        let recovered = tm2.get_task(&t_run.id).expect("persisted task must reload");
+        assert_eq!(recovered.state, "interrupted");
+        assert!(recovered.stage.contains("中断"));
+
+        // 5. Memo #6 auto-index safety gate blocks diff_depth, >500 MiB, and >6h windows
+        assert!(evaluate_auto_index_safety(&["diff_depth".to_string()], 1024, None, None).is_err());
+        assert!(evaluate_auto_index_safety(&["agg_trade".to_string()], 600 * 1024 * 1024, None, None).is_err());
+        assert!(evaluate_auto_index_safety(
+            &["agg_trade".to_string()],
+            1024,
+            Some("1794752640000000000"),
+            Some("1794780000000000000"),
+        )
+        .is_err());
+        assert!(evaluate_auto_index_safety(
+            &["agg_trade".to_string()],
+            10 * 1024 * 1024,
+            Some("1794752640000000000"),
+            Some("1794756240000000000"),
+        )
+        .is_ok());
 
         let _ = fs::remove_dir_all(&root);
     }

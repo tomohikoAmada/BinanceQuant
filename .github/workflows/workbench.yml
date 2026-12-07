@@ -41,10 +41,12 @@ jobs:
           pytest -v tests/test_mnt4_6_workbench.py
         shell: bash
 
-      - name: Build TypeScript frontend & verify typecheck
+      - name: Build TypeScript frontend, run Vitest behavior suite & verify typecheck
         working-directory: workbench
         run: |
           npm ci
+          npm run typecheck
+          npm test
           npm run build
 
       - name: Run Rust functional, SHA-256, SQLite parity, MCP isolation & benchmark-isolation tests

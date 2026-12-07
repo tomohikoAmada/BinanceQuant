@@ -13,7 +13,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "BinanceResearchWorkbench · M-NT4.6",
+        "title": "BinanceResearchWorkbench",
         "width": 1440,
         "height": 920,
         "minWidth": 1120,

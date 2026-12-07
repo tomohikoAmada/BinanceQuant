@@ -586,6 +586,79 @@ export function formatBytes(bytes: number): string {
   return `${v.toFixed(i === 0 ? 0 : 2)} ${units[i]}`;
 }
 
+export type WorkbenchPage = "market" | "data" | "research" | "runs" | "settings";
+export type MarketMode = "browse" | "replay";
+export type WindowPreset = "15m" | "1h" | "4h" | "1d" | "all" | "custom";
+export type KlineIntervalSecs = 60 | 300 | 900 | 3600;
+
+export interface TimelineResponse {
+  status: string;
+  track: string;
+  clock_mode: string;
+  market: string;
+  symbol: string;
+  total_steps: number;
+  min_ts_ns: string | null;
+  max_ts_ns: string | null;
+  resolved_step_index: number | null;
+  resolved_ts_ns: string | null;
+  gap_timestamps_ns: string[];
+  sample_timestamps_ns: string[];
+  query_ms: number;
+}
+
+export interface SymbolSpecResponse {
+  market: string;
+  symbol: string;
+  tick_size: string;
+  step_size: string;
+  price_precision: number;
+  qty_precision: number;
+  source: "frozen_spec" | "known_exchange_spec" | "inferred_from_data" | "default" | string;
+}
+
+export interface MarketSnapshotResponse {
+  status: string;
+  clock_mode: string;
+  market: string;
+  symbol: string;
+  visible_cutoff_ns: string | null;
+  klines: TradeKlinesResponse;
+  quotes: ChartWindowResponse;
+  analytics: TradeAnalyticsResponse;
+  recent_trades: RecentTradesResponse;
+  l2_as_of: L2AsOfResponse;
+  liquidations: LiquidationsResponse;
+  query_ms: number;
+}
+
+export interface UiErrorAction {
+  label: string;
+  actionId: string;
+}
+
+export interface UiError {
+  code: string;
+  summary: string;
+  detail: string;
+  actions?: UiErrorAction[];
+}
+
+export interface RecentDirectoryEntry {
+  path: string;
+  label: string;
+  lastOpenedAt: number;
+}
+
+export interface PerDirectoryPreference {
+  market: string;
+  symbol: string;
+  windowPreset: WindowPreset;
+  windowStartNs: string | null;
+  windowEndNs: string | null;
+  intervalSecs: KlineIntervalSecs;
+}
+
 export function formatUsdt(v: number): string {
   if (!Number.isFinite(v)) return "—";
   const abs = Math.abs(v);

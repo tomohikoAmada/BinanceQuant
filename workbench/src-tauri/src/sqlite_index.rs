@@ -3329,3 +3329,345 @@ pub fn query_liquidations(
         records,
     })
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineResponse {
+    pub status: String,
+    pub track: String,
+    pub clock_mode: String,
+    pub market: String,
+    pub symbol: String,
+    pub total_steps: usize,
+    pub min_ts_ns: Option<String>,
+    pub max_ts_ns: Option<String>,
+    pub resolved_step_index: Option<usize>,
+    pub resolved_ts_ns: Option<String>,
+    pub gap_timestamps_ns: Vec<String>,
+    pub sample_timestamps_ns: Vec<String>,
+    pub query_ms: f64,
+}
+
+/// Fast timeline index/timestamp locator (M-WB2 2.6): avoids fetching 100,000 L2 frames to JS
+/// just to build a replay slider. Supports `trade_klines`, `l2_orderbook`, and `quote_mid`.
+#[allow(clippy::too_many_arguments)]
+pub fn query_timeline(
+    db_path: &Path,
+    market: &str,
+    symbol: &str,
+    start_ns: Option<i64>,
+    end_ns: Option<i64>,
+    clock_mode: ClockMode,
+    track: &str,
+    step_index: Option<usize>,
+    target_ts_ns: Option<i64>,
+    max_samples: usize,
+) -> Result<TimelineResponse, String> {
+    let t0 = Instant::now();
+    let norm_mkt = normalize_market(market);
+    let norm_sym = symbol.trim().to_ascii_uppercase();
+    let norm_track = match track.trim().to_ascii_lowercase().as_str() {
+        "l2" | "l2_orderbook" | "orderbook" => "l2_orderbook",
+        "quote" | "quote_mid" | "bbo" => "quote_mid",
+        _ => "trade_klines",
+    };
+
+    if !matches!(check_index_schema(db_path)?, SchemaCheck::ValidV2) {
+        return Ok(TimelineResponse {
+            status: "EMPTY".to_string(),
+            track: norm_track.to_string(),
+            clock_mode: clock_mode.as_str().to_string(),
+            market: norm_mkt,
+            symbol: norm_sym,
+            total_steps: 0,
+            min_ts_ns: None,
+            max_ts_ns: None,
+            resolved_step_index: None,
+            resolved_ts_ns: None,
+            gap_timestamps_ns: vec![],
+            sample_timestamps_ns: vec![],
+            query_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    let conn = Connection::open(db_path).map_err(|e| format!("open sqlite index: {e}"))?;
+    let ts_col = clock_mode.ts_column();
+    let table = match norm_track {
+        "l2_orderbook" => "orderbook_frames",
+        "quote_mid" => "quote_events",
+        _ => "trade_events",
+    };
+
+    let count_sql = format!(
+        "SELECT COUNT(*), MIN({ts_col}), MAX({ts_col}) FROM {table}
+         WHERE market = ?1 AND symbol = ?2
+           AND {ts_col} IS NOT NULL
+           AND (?3 IS NULL OR {ts_col} >= ?3)
+           AND (?4 IS NULL OR {ts_col} < ?4)"
+    );
+    let (total_i64, min_ts, max_ts): (i64, Option<i64>, Option<i64>) = conn
+        .query_row(&count_sql, params![norm_mkt, norm_sym, start_ns, end_ns], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .map_err(|e| format!("timeline count: {e}"))?;
+    let total_steps = total_i64.max(0) as usize;
+
+    if total_steps == 0 {
+        return Ok(TimelineResponse {
+            status: "EMPTY".to_string(),
+            track: norm_track.to_string(),
+            clock_mode: clock_mode.as_str().to_string(),
+            market: norm_mkt,
+            symbol: norm_sym,
+            total_steps: 0,
+            min_ts_ns: None,
+            max_ts_ns: None,
+            resolved_step_index: None,
+            resolved_ts_ns: None,
+            gap_timestamps_ns: vec![],
+            sample_timestamps_ns: vec![],
+            query_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    let mut resolved_idx: Option<usize> = None;
+    let mut resolved_ts: Option<i64> = None;
+
+    if let Some(target) = target_ts_ns {
+        let idx_sql = format!(
+            "SELECT COUNT(*) FROM {table}
+             WHERE market = ?1 AND symbol = ?2
+               AND {ts_col} IS NOT NULL
+               AND (?3 IS NULL OR {ts_col} >= ?3)
+               AND (?4 IS NULL OR {ts_col} < ?4)
+               AND {ts_col} <= ?5"
+        );
+        let cnt_le: i64 = conn
+            .query_row(
+                &idx_sql,
+                params![norm_mkt, norm_sym, start_ns, end_ns, target],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let idx = if cnt_le <= 0 {
+            0usize
+        } else {
+            (cnt_le as usize - 1).min(total_steps - 1)
+        };
+        resolved_idx = Some(idx);
+        let at_sql = format!(
+            "SELECT {ts_col} FROM {table}
+             WHERE market = ?1 AND symbol = ?2
+               AND {ts_col} IS NOT NULL
+               AND (?3 IS NULL OR {ts_col} >= ?3)
+               AND (?4 IS NULL OR {ts_col} < ?4)
+             ORDER BY {ts_col} ASC
+             LIMIT 1 OFFSET ?5"
+        );
+        resolved_ts = conn
+            .query_row(
+                &at_sql,
+                params![norm_mkt, norm_sym, start_ns, end_ns, idx as i64],
+                |r| r.get(0),
+            )
+            .ok();
+    } else if let Some(idx_req) = step_index {
+        let idx = idx_req.min(total_steps - 1);
+        resolved_idx = Some(idx);
+        let at_sql = format!(
+            "SELECT {ts_col} FROM {table}
+             WHERE market = ?1 AND symbol = ?2
+               AND {ts_col} IS NOT NULL
+               AND (?3 IS NULL OR {ts_col} >= ?3)
+               AND (?4 IS NULL OR {ts_col} < ?4)
+             ORDER BY {ts_col} ASC
+             LIMIT 1 OFFSET ?5"
+        );
+        resolved_ts = conn
+            .query_row(
+                &at_sql,
+                params![norm_mkt, norm_sym, start_ns, end_ns, idx as i64],
+                |r| r.get(0),
+            )
+            .ok();
+    }
+
+    // Sample evenly spaced timestamps (<= max_samples) for smooth slider scrubbing & coverage cues.
+    let sample_cap = max_samples.clamp(2, 600);
+    let mut sample_timestamps_ns = Vec::new();
+    let stride = (total_steps / sample_cap).max(1);
+    let mut offset = 0usize;
+    let at_sql = format!(
+        "SELECT {ts_col} FROM {table}
+         WHERE market = ?1 AND symbol = ?2
+           AND {ts_col} IS NOT NULL
+           AND (?3 IS NULL OR {ts_col} >= ?3)
+           AND (?4 IS NULL OR {ts_col} < ?4)
+         ORDER BY {ts_col} ASC
+         LIMIT 1 OFFSET ?5"
+    );
+    if let Ok(mut stmt) = conn.prepare(&at_sql) {
+        while offset < total_steps && sample_timestamps_ns.len() < sample_cap {
+            if let Ok(ts) = stmt.query_row(
+                params![norm_mkt, norm_sym, start_ns, end_ns, offset as i64],
+                |r| r.get::<_, i64>(0),
+            ) {
+                sample_timestamps_ns.push(ts.to_string());
+            }
+            offset = offset.saturating_add(stride);
+        }
+        if let Some(mx) = max_ts {
+            let mx_s = mx.to_string();
+            if sample_timestamps_ns.last().map(|s| s.as_str()) != Some(mx_s.as_str()) {
+                sample_timestamps_ns.push(mx_s);
+            }
+        }
+    }
+
+    // Collect up to 200 degraded/gap timestamps (health != 1) for quick "Jump to Next Gap"
+    let gap_sql = format!(
+        "SELECT {ts_col} FROM {table}
+         WHERE market = ?1 AND symbol = ?2
+           AND {ts_col} IS NOT NULL
+           AND health != 1
+           AND (?3 IS NULL OR {ts_col} >= ?3)
+           AND (?4 IS NULL OR {ts_col} < ?4)
+         ORDER BY {ts_col} ASC
+         LIMIT 200"
+    );
+    let mut gap_timestamps_ns = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(&gap_sql) {
+        if let Ok(rows) = stmt.query_map(params![norm_mkt, norm_sym, start_ns, end_ns], |r| {
+            r.get::<_, i64>(0)
+        }) {
+            for r in rows.flatten() {
+                gap_timestamps_ns.push(r.to_string());
+            }
+        }
+    }
+
+    Ok(TimelineResponse {
+        status: "OK".to_string(),
+        track: norm_track.to_string(),
+        clock_mode: clock_mode.as_str().to_string(),
+        market: norm_mkt,
+        symbol: norm_sym,
+        total_steps,
+        min_ts_ns: min_ts.map(|v| v.to_string()),
+        max_ts_ns: max_ts.map(|v| v.to_string()),
+        resolved_step_index: resolved_idx,
+        resolved_ts_ns: resolved_ts.map(|v| v.to_string()),
+        gap_timestamps_ns,
+        sample_timestamps_ns,
+        query_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolSpecResponse {
+    pub market: String,
+    pub symbol: String,
+    pub tick_size: String,
+    pub step_size: String,
+    pub price_precision: u32,
+    pub qty_precision: u32,
+    pub source: String, // "known_exchange_spec" | "inferred_from_data" | "default"
+}
+
+fn decimal_places(val: f64) -> u32 {
+    if !val.is_finite() || val == 0.0 {
+        return 0;
+    }
+    let s = format!("{val:.8}");
+    let trimmed = s.trim_end_matches('0');
+    if let Some((_, frac)) = trimmed.split_once('.') {
+        frac.len() as u32
+    } else {
+        0
+    }
+}
+
+/// Resolves tick/step precision for price and quantity formatting (M-WB2 2.8 / C15).
+pub fn get_symbol_spec(db_path: &Path, market: &str, symbol: &str) -> SymbolSpecResponse {
+    let norm_mkt = normalize_market(market);
+    let norm_sym = symbol.trim().to_ascii_uppercase();
+
+    // Known canonical Binance Spot / USD-M precision table for primary symbols.
+    let known: Option<(&str, &str, u32, u32)> = match (norm_mkt.as_str(), norm_sym.as_str()) {
+        ("USD_M", "BTCUSDT") => Some(("0.1", "0.001", 1, 3)),
+        ("SPOT", "BTCUSDT") => Some(("0.01", "0.00001", 2, 5)),
+        ("USD_M", "ETHUSDT") => Some(("0.01", "0.001", 2, 3)),
+        ("SPOT", "ETHUSDT") => Some(("0.01", "0.0001", 2, 4)),
+        ("USD_M", "SOLUSDT") => Some(("0.01", "0.01", 2, 2)),
+        ("SPOT", "SOLUSDT") => Some(("0.01", "0.001", 2, 3)),
+        ("USD_M", "BNBUSDT") => Some(("0.01", "0.01", 2, 2)),
+        ("SPOT", "BNBUSDT") => Some(("0.01", "0.001", 2, 3)),
+        ("USD_M", "XRPUSDT") => Some(("0.0001", "0.1", 4, 1)),
+        ("SPOT", "XRPUSDT") => Some(("0.0001", "1", 4, 0)),
+        (_, "DOGEUSDT") => Some(("0.00001", "1", 5, 0)),
+        (_, "PEPEUSDT") | (_, "1000PEPEUSDT") => Some(("0.00000001", "1", 8, 0)),
+        _ => None,
+    };
+
+    if let Some((tick, step, p_prec, q_prec)) = known {
+        return SymbolSpecResponse {
+            market: norm_mkt,
+            symbol: norm_sym,
+            tick_size: tick.to_string(),
+            step_size: step.to_string(),
+            price_precision: p_prec,
+            qty_precision: q_prec,
+            source: "known_exchange_spec".to_string(),
+        };
+    }
+
+    // Fallback: infer precision from up to 300 real trade rows in SQLite index.
+    if matches!(check_index_schema(db_path), Ok(SchemaCheck::ValidV2)) {
+        if let Ok(conn) = Connection::open(db_path) {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT price, qty FROM trade_events WHERE market = ?1 AND symbol = ?2 LIMIT 300",
+            ) {
+                let mut max_p = 0u32;
+                let mut max_q = 0u32;
+                let mut seen = 0usize;
+                if let Ok(rows) = stmt.query_map(params![norm_mkt, norm_sym], |r| {
+                    Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?))
+                }) {
+                    for (px, q) in rows.flatten() {
+                        max_p = max_p.max(decimal_places(px));
+                        max_q = max_q.max(decimal_places(q));
+                        seen += 1;
+                    }
+                }
+                if seen > 0 {
+                    let p_prec = max_p.clamp(1, 8);
+                    let q_prec = max_q.min(6);
+                    let tick = format!("{:.*}", p_prec as usize, 10f64.powi(-(p_prec as i32)));
+                    let step = if q_prec == 0 {
+                        "1".to_string()
+                    } else {
+                        format!("{:.*}", q_prec as usize, 10f64.powi(-(q_prec as i32)))
+                    };
+                    return SymbolSpecResponse {
+                        market: norm_mkt,
+                        symbol: norm_sym,
+                        tick_size: tick,
+                        step_size: step,
+                        price_precision: p_prec,
+                        qty_precision: q_prec,
+                        source: "inferred_from_data".to_string(),
+                    };
+                }
+            }
+        }
+    }
+
+    SymbolSpecResponse {
+        market: norm_mkt,
+        symbol: norm_sym,
+        tick_size: "0.01".to_string(),
+        step_size: "0.001".to_string(),
+        price_precision: 2,
+        qty_precision: 3,
+        source: "default".to_string(),
+    }
+}

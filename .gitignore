@@ -17,5 +17,7 @@ BinanceGatewayClientBenchmark/target/
 *.dylib
 workbench/node_modules/
 workbench/dist/
+workbench/test-results/
+workbench/playwright-report/
 workbench/src-tauri/target/
 workbench/src-tauri/gen/

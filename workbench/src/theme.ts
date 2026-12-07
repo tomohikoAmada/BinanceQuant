@@ -22,11 +22,25 @@ function resolveTheme(pref: ThemePreference, overrideSystem?: ResolvedTheme): Re
   return overrideSystem ?? detectSystemTheme();
 }
 
+function syncNativeWindowTheme(pref: ThemePreference): void {
+  if (typeof window === "undefined") return;
+  if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) return;
+  void import("@tauri-apps/api/window")
+    .then(async ({ getCurrentWindow }) => {
+      const win = getCurrentWindow();
+      await win.setTheme(pref === "system" ? null : pref);
+    })
+    .catch(() => {
+      // Optional in headless / browser preview
+    });
+}
+
 function applyDomTheme(pref: ThemePreference, resolved: ResolvedTheme): void {
   if (typeof document === "undefined") return;
   document.documentElement.dataset.theme = resolved;
   document.documentElement.dataset.themePref = pref;
   document.documentElement.style.colorScheme = resolved;
+  syncNativeWindowTheme(pref);
 }
 
 function notify(): void {

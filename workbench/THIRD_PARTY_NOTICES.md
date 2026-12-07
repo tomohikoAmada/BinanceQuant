@@ -1,22 +1,38 @@
-# Third-Party Notices — BinanceResearchWorkbench (M-NT4.6)
+# Third-Party Notices — BinanceResearchWorkbench
 
-This application bundles and uses the following open-source libraries:
+This desktop application incorporates the following open-source libraries:
 
-## 1. TradingView Lightweight Charts™ (v5.3.0)
-- **License**: Apache License 2.0 (`node_modules/lightweight-charts/LICENSE`)
-- **Attribution**: Charting powered by TradingView Lightweight Charts™ — https://www.tradingview.com/
-- **Repository**: https://github.com/tradingview/lightweight-charts
-- **Note**: Apache 2.0 requires retaining this notice and the visible attribution link to TradingView inside the desktop application UI.
+## TradingView Lightweight Charts
+- **Version**: `5.3.0`
+- **Copyright**: Copyright (c) 2025 TradingView, Inc.
+- **License**: Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+- **Website**: https://www.tradingview.com/lightweight-charts/
+- **Attribution**: Charts are powered by TradingView Lightweight Charts (Apache-2.0). Visible attribution is preserved in the application footer and chart widget (`attributionLogo: true`).
 
-## 2. Tauri 2 (`tauri`, `tauri-plugin-dialog`, `@tauri-apps/api`)
+## React & React DOM
+- **Version**: `19.x`
+- **Copyright**: Copyright (c) Meta Platforms, Inc. and affiliates.
+- **License**: MIT License
+
+## Zustand
+- **Version**: `5.x`
+- **Copyright**: Copyright (c) Poimandres contributors
+- **License**: MIT License
+
+## TanStack Query & TanStack Virtual
+- **Version**: `@tanstack/react-query 5.x`, `@tanstack/react-virtual 3.x`
+- **Copyright**: Copyright (c) Tanner Linsley
+- **License**: MIT License
+
+## Radix UI Primitives
+- **Packages**: `@radix-ui/react-tabs`, `@radix-ui/react-dialog`, `@radix-ui/react-tooltip`, `@radix-ui/react-dropdown-menu`
+- **Copyright**: Copyright (c) WorkOS
+- **License**: MIT License
+
+## Tauri 2 & Official Plugins
+- **Packages**: `tauri`, `tauri-plugin-dialog`, `tauri-plugin-store`, `@tauri-apps/api`
+- **Copyright**: Copyright (c) Tauri Programme within The Commons Conservancy
 - **License**: Apache-2.0 OR MIT
-- **Repository**: https://github.com/tauri-apps/tauri
 
-## 3. Rust Backend Crates
-- `rusqlite` (MIT, bundled SQLite Public Domain)
-- `zstd` / `zstd-sys` (MIT / BSD-3-Clause)
-- `flate2` (MIT OR Apache-2.0)
-- `csv` (Unlicense OR MIT)
-- `tokio` / `tokio-util` (MIT)
-- `serde` / `serde_json` (MIT OR Apache-2.0)
-- `sha2` / `hex` (MIT OR Apache-2.0)
+## Rust Core Dependencies
+- `rusqlite` (MIT), `serde` / `serde_json` (Apache-2.0 OR MIT), `tokio` / `tokio-util` (MIT), `csv` (Unlicense OR MIT), `sha2` / `hex` (Apache-2.0 OR MIT), `flate2` (Apache-2.0 OR MIT), `zstd` (MIT).
